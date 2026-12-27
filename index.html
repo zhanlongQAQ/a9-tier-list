@@ -485,6 +485,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
       <button class="nav-tab" data-tab="wildcard">🃏 万能卡分配</button>
       <button class="nav-tab" data-tab="mp">🏆 多人段位榜</button>
       <button class="nav-tab" data-tab="cls">🚗 各等级排行</button>
+      <button class="nav-tab" data-tab="audit">📋 车库核对</button>
     </nav>
 
     <div class="top-actions">
@@ -635,6 +636,9 @@ const state = {
   clsTier: "ALL",
   clsOwn: "ALL",
   clsSearch: "",
+  auditFilter: "UNOWNED",  // UNOWNED | OWNED_UNMAX | MAXED | ALL
+  auditClass: "ALL",       // ALL | R | S | A | B | C | D
+  auditSearch: "",
   editingId: null,
 };
 
@@ -1653,6 +1657,130 @@ function renderWelcomeBanner() {
   </div>`;
 }
 
+// ---------------- VIEW 4: GARAGE AUDIT / UNOWNED CHECKLIST ----------------
+function renderAuditView() {
+  const all = RAW_DATA.cars;
+  const unowned = all.filter(c => !getGarage(c).own);
+  const ownedUnmax = all.filter(c => { const g = getGarage(c); return g.own && !isEffectivelyMaxed(c, g); });
+  const maxed = all.filter(c => isEffectivelyMaxed(c, getGarage(c)));
+  const ownedTotal = all.length - unowned.length;
+
+  let pool = all;
+  if (state.auditFilter === "UNOWNED") pool = unowned;
+  else if (state.auditFilter === "OWNED_UNMAX") pool = ownedUnmax;
+  else if (state.auditFilter === "MAXED") pool = maxed;
+
+  const clsPills = [
+    `<button class="pill ${state.auditClass==="ALL"?"active":""}" data-audcls="ALL">全部车阶 <span class="cnt">${pool.length}</span></button>`,
+    ...RAW_DATA.classes.map(cl => {
+      const n = pool.filter(c => c.cls === cl).length;
+      return `<button class="pill ${state.auditClass===cl?"active":""}" data-audcls="${cl}"><span class="cls-badge cls-${cl}" style="width:17px;height:17px;font-size:10px">${cl}</span> ${cl} 级 <span class="cnt">${n}</span></button>`;
+    }),
+  ].join("");
+
+  let list = pool.filter(c => {
+    if (state.auditClass !== "ALL" && c.cls !== state.auditClass) return false;
+    if (!matchSearch(c, state.auditSearch)) return false;
+    return true;
+  });
+
+  // 严格按「游戏车库顺序」排序：车阶 R → S → A → B → C → D，同阶内按满改分降序！
+  list.sort((a, b) => (RAW_DATA.classes.indexOf(a.cls) - RAW_DATA.classes.indexOf(b.cls)) || (b.rank - a.rank));
+  window._currentExportRows = list;
+
+  // 按车阶分组渲染，方便对照游戏内车库从上往下扫一眼勾完
+  const groups = RAW_DATA.classes
+    .map(cl => ({ cl, items: list.filter(c => c.cls === cl) }))
+    .filter(g => g.items.length > 0);
+
+  const groupsHtml = groups.length
+    ? groups.map(grp => `
+      <div class="card" style="padding:14px 16px;">
+        <div class="card-head" style="margin-bottom:10px;">
+          <h3 class="card-title">
+            <span class="cls-badge cls-${grp.cl}">${grp.cl}</span>
+            ${grp.cl} 级车（${grp.items.length} 辆）
+          </h3>
+          <span style="font-size:12px;color:var(--text-sub);">按满改评分降序 · 与游戏内车库顺序一致</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:72px">满改分</th>
+                <th>赛车</th>
+                <th>多人段位 / 档位</th>
+                <th>一键修改星级（点完立刻同步全站）</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${grp.items.map(c => {
+                const g = getGarage(c);
+                const maxS = expectedMaxStars(c, g);
+                const isMx = isEffectivelyMaxed(c, g);
+                const starBtns = [];
+                for (let s = 1; s <= maxS; s++) {
+                  const isCur = g.own && g.st === s && !isMx;
+                  starBtns.push(`<button class="qbtn ${isCur?'on':''}" data-qset="${c.id}|${s}">${s}★</button>`);
+                }
+                return `<tr>
+                  <td class="num" style="font-weight:800;font-size:14px;">${c.rank}</td>
+                  <td>
+                    <div class="car-cell">
+                      <img class="car-thumb" src="${c.img}" alt="" loading="lazy" />
+                      <div>
+                        <div class="car-en">${esc(c.en)}${g.key?'<span class="tag-mini tag-key">🔑钥匙</span>':''}</div>
+                        <div class="car-sub">${esc(c.zh || c.brand)}${c.brand && c.zh ? ' · '+esc(c.brand) : ''}</div>
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    <span class="lg-chip">${c.lg} #${c.lg_rk}</span>
+                    <span class="tier-badge tier-${c.mp_t}" style="margin-left:4px;">${c.mp_t} ${c.mp_s.toFixed(2)}</span>
+                  </td>
+                  <td>
+                    <div class="qbar" style="max-width:none;">
+                      <button class="qbtn ${!g.own?'on-none':''}" data-qset="${c.id}|0">未拥有</button>
+                      ${starBtns.join("")}
+                      <button class="qbtn ${isMx?'on-max':''}" data-qset="${c.id}|max">满星(${maxS}★)</button>
+                      <button class="qbtn" data-edit="${c.id}" title="更多设置">⋯</button>
+                    </div>
+                  </td>
+                </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `).join("")
+    : `<div class="card" style="text-align:center;padding:32px;color:var(--text-sub);">当前筛选下没有车辆 🎉</div>`;
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">📋 车库快速核对清单（已拥有 <span class="num" style="color:#4ade80">${ownedTotal}</span> / ${all.length} 辆 · 未拥有 <span class="num" style="color:#fb923c">${unowned.length}</span> 辆）</h2>
+          <div class="card-desc">车库数量多时直接看 <b>「仅看未拥有」</b>（按游戏内车阶+满改分顺序排列），扫一眼把你其实已经拥有的那几辆点一下星级或「满星」就立刻对齐！</div>
+        </div>
+        ${IS_SHARE && ownedTotal < 50 ? `<button class="btn" id="btnMarkAllOwned" title="老玩家如果已有 250+ 辆车，可先一键全标已拥有，再去把少数没解锁的点成未拥有">⚡ 老玩家反选：一键全标已拥有</button>` : ""}
+      </div>
+
+      <div class="prio-tabs">
+        <button class="prio-tab ${state.auditFilter==="UNOWNED"?"active":""}" data-audf="UNOWNED">⬜ 仅看未拥有 (${unowned.length})</button>
+        <button class="prio-tab ${state.auditFilter==="OWNED_UNMAX"?"active":""}" data-audf="OWNED_UNMAX">🔥 已拥有未满星 (${ownedUnmax.length})</button>
+        <button class="prio-tab ${state.auditFilter==="MAXED"?"active":""}" data-audf="MAXED">⭐ 已满星 (${maxed.length})</button>
+        <button class="prio-tab ${state.auditFilter==="ALL"?"active":""}" data-audf="ALL">全部车辆 (${all.length})</button>
+      </div>
+
+      <div class="pill-bar">${clsPills}</div>
+      <div class="filters" style="margin-bottom:0;">
+        <input class="search-input" id="audSearch" placeholder="按车名、别名、品牌或满改分快速搜..." value="${esc(state.auditSearch)}" />
+      </div>
+    </div>
+    ${groupsHtml}
+  `;
+}
+
 // ---------------- RENDER & EVENTS ----------------
 function render() {
   document.querySelectorAll("#mainNav .nav-tab").forEach(btn => {
@@ -1677,6 +1805,7 @@ function render() {
   if (state.tab === "planner") app.innerHTML = banner + renderPlanner();
   else if (state.tab === "wildcard") app.innerHTML = banner + renderWildcardView();
   else if (state.tab === "mp") app.innerHTML = banner + renderMpView();
+  else if (state.tab === "audit") app.innerHTML = banner + renderAuditView();
   else app.innerHTML = banner + renderClassView();
   bindDynamicEvents();
 }
@@ -1787,6 +1916,29 @@ function bindDynamicEvents() {
   if (cO) cO.addEventListener("change", e => { state.clsOwn = e.target.value; render(); });
   const cSo = document.getElementById("clsSortSel");
   if (cSo) cSo.addEventListener("change", e => { state.clsSort = e.target.value; render(); });
+
+  // Audit controls
+  document.querySelectorAll("[data-audf]").forEach(el => {
+    el.addEventListener("click", () => { state.auditFilter = el.dataset.audf; render(); });
+  });
+  document.querySelectorAll("[data-audcls]").forEach(el => {
+    el.addEventListener("click", () => { state.auditClass = el.dataset.audcls; render(); });
+  });
+  const audS = document.getElementById("audSearch");
+  if (audS) audS.addEventListener("input", e => { state.auditSearch = e.target.value; render(); document.getElementById("audSearch").focus(); });
+  const btnAll = document.getElementById("btnMarkAllOwned");
+  if (btnAll) btnAll.addEventListener("click", () => {
+    if (!confirm("将全部 353 辆车先设为「已拥有(满星)」，之后你只需在「全部车辆」里把少数没有的车点成「未拥有」或改星级即可。确认吗？")) return;
+    for (const c of RAW_DATA.cars) {
+      const g = getGarage(c);
+      const maxS = expectedMaxStars(c, g);
+      overrides[c.id] = { ...g, own: true, st: maxS, max: true, nbp: null, nst: null };
+    }
+    saveOverrides();
+    state.auditFilter = "ALL";
+    render();
+    showToast("已全部设为已拥有满星！现在把少数没解锁的改一下就行");
+  });
 }
 
 // ---------------- EDIT MODAL ----------------
