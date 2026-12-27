@@ -676,12 +676,19 @@ function expectedMaxStars(car, g) {
   return car.rank >= 2500 ? 5 : (car.rank >= 1900 ? 4 : 3);
 }
 
+function isEffectivelyMaxed(car, g) {
+  if (!g.own) return false;
+  if (g.max || g.gold) return true;
+  const maxS = expectedMaxStars(car, g);
+  return g.st > 0 && g.st >= maxS;
+}
+
 function getAdvice(car, g) {
   const isTop = car.mp_t === "T0" || car.mp_t === "T1" || car.s_t === "T0" || car.s_t === "T1";
   const isMid = car.mp_t === "T2" || car.s_t === "T2";
   if (g.own) {
     if (g.gold) return { cls: "adv-ready", txt: "🏆 已金车毕业", prio: 10 };
-    if (g.max) return { cls: "adv-ready", txt: isTop ? "✅ 满星主力" : "✅ 已满星", prio: 20 };
+    if (isEffectivelyMaxed(car, g)) return { cls: "adv-ready", txt: isTop ? "✅ 满星主力" : "✅ 已满星", prio: 20 };
     if (car.mp_t === "T0" || car.s_t === "T0") return { cls: "adv-up", txt: "🔥 必升满 · T0人权", prio: 100 };
     if (car.mp_t === "T1" || car.s_t === "T1") return { cls: "adv-up", txt: "⬆️ 优先升星 · T1主力", prio: 85 };
     if (isMid) return { cls: "adv-skip", txt: "👍 酌情补星", prio: 40 };
@@ -698,25 +705,26 @@ function getAdvice(car, g) {
 function renderGarageCell(car) {
   const g = getGarage(car);
   const maxS = expectedMaxStars(car, g);
+  const maxed = isEffectivelyMaxed(car, g);
   if (state.quickEdit) {
     const starBtns = [];
     for (let s = 1; s <= maxS; s++) {
-      const isCur = g.own && g.st === s && !g.max;
+      const isCur = g.own && g.st === s && !maxed;
       starBtns.push(`<button class="qbtn ${isCur?'on':''}" data-qset="${car.id}|${s}">${s}★</button>`);
     }
     return `<div class="qbar">
       <button class="qbtn ${!g.own?'on-none':''}" data-qset="${car.id}|0" title="设为未拥有">未</button>
       ${starBtns.join("")}
-      <button class="qbtn ${g.own && (g.max||g.gold)?'on-max':''}" data-qset="${car.id}|max" title="设为已拥有且满星">满星</button>
+      <button class="qbtn ${maxed?'on-max':''}" data-qset="${car.id}|max" title="设为已拥有且满星">满星</button>
       <button class="qbtn" data-edit="${car.id}" title="更多设置(钥匙车/心愿单/备注)">⋯</button>
     </div>`;
   }
   let cls = "g-btn";
   let sub = "";
   if (g.own) {
-    cls += g.max || g.gold ? " maxed" : " owned";
+    cls += maxed ? " maxed" : " owned";
     if (g.gold) sub = "已满改(金车)";
-    else if (g.max) sub = `${g.st}★ · 已满星`;
+    else if (maxed) sub = `${g.st}★ · 已满星`;
     else if (g.nbp) sub = `${g.st}★ · 升${g.nst}★需${g.nbp}图`;
     else sub = `${g.st}★ · 已拥有`;
   } else if (g.st > 0) {
@@ -758,8 +766,8 @@ function matchOwnFilter(car, ownFilter) {
   const g = getGarage(car);
   if (ownFilter === "ALL") return true;
   if (ownFilter === "OWNED") return g.own;
-  if (ownFilter === "OWNED_UNMAX") return g.own && !g.max && !g.gold;
-  if (ownFilter === "MAXED") return g.own && (g.max || g.gold);
+  if (ownFilter === "OWNED_UNMAX") return g.own && !isEffectivelyMaxed(car, g);
+  if (ownFilter === "MAXED") return isEffectivelyMaxed(car, g);
   if (ownFilter === "UNOWNED") return !g.own;
   if (ownFilter === "KEY") return g.key;
   if (ownFilter === "WISH") return g.wish;
@@ -782,12 +790,12 @@ function matchSearch(car, q) {
 function renderPlanner() {
   const cars = RAW_DATA.cars;
   const owned = cars.filter(c => getGarage(c).own);
-  const maxed = owned.filter(c => { const g = getGarage(c); return g.max || g.gold; });
+  const maxed = owned.filter(c => isEffectivelyMaxed(c, getGarage(c)));
   const topMeta = cars.filter(c => c.mp_t === "T0" || c.mp_t === "T1");
   const topOwned = topMeta.filter(c => getGarage(c).own);
   const upgradeList = cars.filter(c => {
     const g = getGarage(c);
-    return g.own && !g.max && !g.gold && (c.mp_t === "T0" || c.mp_t === "T1" || c.s_t === "T0" || c.s_t === "T1");
+    return g.own && !isEffectivelyMaxed(c, g) && (c.mp_t === "T0" || c.mp_t === "T1" || c.s_t === "T0" || c.s_t === "T1");
   });
   const keyWaitList = cars.filter(c => {
     const g = getGarage(c);
@@ -1057,7 +1065,10 @@ function renderWildcardView() {
   const wcOrder = ["D", "C", "B", "A", "S", "R"];
 
   const clsPills = wcOrder.map(cl => {
-    const cnt = all.filter(c => c.cls === cl && getGarage(c).own && !getGarage(c).max && !getGarage(c).gold).length;
+    const cnt = all.filter(c => {
+      const g = getGarage(c);
+      return c.cls === cl && g.own && !isEffectivelyMaxed(c, g);
+    }).length;
     return `<button class="pill ${state.wcClass===cl?"active":""}" data-wccls="${cl}">
       <span class="cls-badge cls-${cl}" style="width:18px;height:18px;font-size:10px">${cl}</span>
       ${cl} 级万能卡 <span class="cnt">${cnt}辆可喂</span>
@@ -1067,27 +1078,26 @@ function renderWildcardView() {
   const clsAll = all.filter(c => c.cls === state.wcClass);
   const ownedUnmax = clsAll.filter(c => {
     const g = getGarage(c);
-    return g.own && !g.max && !g.gold;
+    return g.own && !isEffectivelyMaxed(c, g);
   });
-  const ownedMaxed = clsAll.filter(c => {
-    const g = getGarage(c);
-    return g.own && (g.max || g.gold);
-  });
+  const ownedMaxed = clsAll.filter(c => isEffectivelyMaxed(c, getGarage(c)));
   const unownedTop = clsAll.filter(c => {
     const g = getGarage(c);
     return !g.own && (c.mp_t === "T0" || c.mp_t === "T1" || c.s_t === "T0" || c.s_t === "T1");
   }).sort((a, b) => a.cls_rk - b.cls_rk);
 
-  // 候选池（默认仅已拥有未满星；可勾选含未拥有高星钥匙车）
+  // 候选池（严格排除已达满星上限的车，例如 D 级 5★ 满星车不再出现！）
   const poolBase = clsAll.filter(c => {
     const g = getGarage(c);
-    if (g.own && !g.max && !g.gold) return true;
+    if (g.own && !isEffectivelyMaxed(c, g)) return true;
     if (state.wcIncludeKeyWait && !g.own && g.st >= 1 && g.st < expectedMaxStars(c, g)) return true;
     return false;
   });
 
-  // 星级筛选胶囊（游戏里 1★/2★/3★/4★/5★ 万能卡只能喂给对应当前星级的车）
-  const starLevels = [1, 2, 3, 4, 5];
+  // 星级筛选胶囊（最高只到该等级最大可喂星级，如 D/C 级最高 5★ 所以只有 1★~4★ 万能卡）
+  const maxFeedStar = (state.wcClass === "D" || state.wcClass === "C") ? 4 : 5;
+  const starLevels = Array.from({ length: maxFeedStar }, (_, i) => i + 1);
+  if (state.wcStar !== "ALL" && Number(state.wcStar) > maxFeedStar) state.wcStar = "ALL";
   const starPills = [
     `<button class="pill ${state.wcStar==="ALL"?"active":""}" data-wcstar="ALL">全部星级 <span class="cnt">${poolBase.length}</span></button>`,
     ...starLevels.map(st => {
@@ -1101,25 +1111,28 @@ function renderWildcardView() {
 
   window._currentExportRows = candidates;
 
-  // 判断当前有没有真正值得喂的 T0/T1/T2 强车
+  // 判断当前有没有真正值得喂的 T0/T1/T2 强车（T3/T4 绝不放进「首选/次选推荐」大卡！）
   const ownedCands = candidates.filter(c => getGarage(c).own);
+  const worthCands = ownedCands.filter(c => wildcardVerdict(c, getGarage(c)).tierScore >= 3);
   const topWorth = ownedCands.filter(c => ["T0", "T1"].includes(c.mp_t) || ["T0", "T1"].includes(c.s_t));
   let warnHtml = "";
   if (ownedUnmax.length === 0) {
-    warnHtml = `<div class="wc-banner-warn">🎉 你当前已拥有的 <b>${state.wcClass} 级车</b> 已经全部满星（共 ${ownedMaxed.length} 辆）！多余的 ${state.wcClass} 级万能卡可以直接留给后续新解锁的 ${state.wcClass} 级 T0/T1 强车，或溢出发红币。</div>`;
+    warnHtml = `<div class="wc-banner-warn">🎉 你当前已拥有的 <b>${state.wcClass} 级车</b> 已经全部满星（共 ${ownedMaxed.length} 辆），没有可喂的车了！多余的 ${state.wcClass} 级万能卡可以直接留给后续新解锁的 T0/T1 强车，或溢出发红币。</div>`;
   } else if (ownedCands.length === 0) {
     warnHtml = `<div class="wc-banner-warn">💡 你目前没有处于 <b>${state.wcStar}★ 未满星</b> 状态的已拥有 ${state.wcClass} 级车。可以先保留这张 ${state.wcStar}★ ${state.wcClass} 万能卡，或切换「全部星级」查看其他星级推荐。</div>`;
+  } else if (worthCands.length === 0) {
+    warnHtml = `<div class="wc-banner-warn">🛑 当前可喂的 ${ownedCands.length} 辆 ${state.wcClass} 级未满星车全是 <b>T3 / T4 冷门车</b>，<b>不建议浪费万能卡</b>！建议留着等后续解锁 T0/T1 强车，或快溢出时再随便消耗。</div>`;
   } else if (topWorth.length === 0) {
-    warnHtml = `<div class="wc-banner-warn">⚠️ 当前筛选下没有 T0/T1 级强车（最靠前的是 ${ownedCands[0].lg} ${ownedCands[0].mp_t} 的 <b>${esc(ownedCands[0].zh || ownedCands[0].en)}</b>）。如果万能卡还没到上限，建议<b>先留卡</b>给未来解锁的 T0/T1 车，快溢出时再给排第一的。</div>`;
+    warnHtml = `<div class="wc-banner-warn">⚠️ 当前筛选下没有 T0/T1 人权车（最靠前的是 T2 的 <b>${esc(worthCands[0].zh || worthCands[0].en)}</b>）。万能卡未满上限建议先留着，快溢出时再给下方推荐车。</div>`;
   }
 
-  // Top 3 Hero 推荐卡
+  // Top 3 Hero 推荐卡（仅展示 T0/T1/T2 值得喂的车，绝不把 T3/T4「别浪费」标成推荐！）
   const medals = [
     { icon: "🥇 首选喂卡", cls: "rank-gold", col: "#fbbf24" },
     { icon: "🥈 次选推荐", cls: "rank-silver", col: "#38bdf8" },
     { icon: "🥉 备选方案", cls: "rank-bronze", col: "#c084fc" },
   ];
-  const heroCards = ownedCands.slice(0, 3).map((c, idx) => {
+  const heroCards = worthCands.slice(0, 3).map((c, idx) => {
     const g = getGarage(c);
     const v = wildcardVerdict(c, g);
     const m = medals[idx];
@@ -1789,14 +1802,23 @@ function openEditModal(carId) {
   document.getElementById("mTitle").textContent = `[${car.cls}] ${car.en}`;
   document.getElementById("mSub").textContent = `${car.zh ? car.zh + " · " : ""}${car.lg}段位 ${car.mp_t}(${car.mp_s.toFixed(2)}分) · 满改 ${car.rank}`;
 
+  const maxS = expectedMaxStars(car, g);
   const starBox = document.getElementById("mStarPicker");
-  starBox.innerHTML = [0,1,2,3,4,5,6].map(n =>
-    `<button class="sp-btn ${modalDraft.st===n?"active":""}" data-sp="${n}">${n===0?"0★":n+"★"}</button>`
+  starBox.innerHTML = Array.from({ length: maxS + 1 }, (_, n) => n).map(n =>
+    `<button class="sp-btn ${modalDraft.st===n?"active":""}" data-sp="${n}">${n===0?"0★":n+"★"}${n===maxS?"(满)":""}</button>`
   ).join("");
   starBox.querySelectorAll("[data-sp]").forEach(b => {
     b.addEventListener("click", () => {
       modalDraft.st = Number(b.dataset.sp);
       if (modalDraft.st > 0 && !modalDraft.own && !modalDraft.key) modalDraft.own = true;
+      // 选到该车满星上限时自动勾选「已满星」，降星时自动取消「已满星」
+      const reachedMax = modalDraft.own && modalDraft.st >= maxS;
+      modalDraft.max = reachedMax;
+      document.getElementById("mMaxed").checked = reachedMax;
+      if (!reachedMax) {
+        modalDraft.gold = false;
+        document.getElementById("mGold").checked = false;
+      }
       syncModalUI();
     });
   });
