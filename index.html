@@ -85,7 +85,7 @@ button, input, select { font-family: inherit; color: inherit; }
 .brand h1 { margin: 0; font-size: 17px; font-weight: 800; letter-spacing: -0.01em; }
 .brand-sub { font-size: 12px; color: var(--text-sub); }
 .nav-tabs {
-  display: flex; gap: 6px; background: var(--bg-soft);
+  display: flex; flex-wrap: wrap; gap: 6px; background: var(--bg-soft);
   padding: 4px; border-radius: 11px; border: 1px solid var(--border);
 }
 .nav-tab {
@@ -682,7 +682,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
   <div class="modal">
     <div class="modal-hd">
       <div style="display:flex;align-items:center;gap:10px;">
-        <img id="mThumb" class="car-thumb" src="" alt="" />
+        <img id="mThumb" class="car-thumb" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="" />
         <div>
           <div id="mTitle" style="font-weight:800;font-size:15px;"></div>
           <div id="mSub" style="font-size:12px;color:var(--text-sub);"></div>
@@ -720,6 +720,21 @@ tbody tr:hover { background: var(--bg-card-hover); }
     <div class="modal-ft">
       <button class="btn" id="mResetOne">恢复扫描初始值</button>
       <button class="btn btn-primary" id="mSave">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-page Confirm Modal (works inside sandboxed sidebars/iframes) -->
+<div class="modal-bg" id="confirmModal">
+  <div class="modal" style="max-width:420px;">
+    <div class="modal-hd">
+      <div id="cmTitle" style="font-weight:800;font-size:15px;">请确认操作</div>
+      <button class="modal-close" id="cmClose">×</button>
+    </div>
+    <div id="cmBody" style="font-size:13px;color:var(--text-sub);line-height:1.6;"></div>
+    <div class="modal-ft">
+      <button class="btn" id="cmCancel">取消</button>
+      <button class="btn btn-primary" id="cmOk">确认</button>
     </div>
   </div>
 </div>
@@ -2625,16 +2640,21 @@ function bindDynamicEvents() {
   bindSearchInput("audSearch", "auditSearch");
   const btnAll = document.getElementById("btnMarkAllOwned");
   if (btnAll) btnAll.addEventListener("click", () => {
-    if (!confirm("将全部 353 辆车先设为「已拥有(满星)」，之后你只需在「全部车辆」里把少数没有的车点成「未拥有」或改星级即可。确认吗？")) return;
-    for (const c of RAW_DATA.cars) {
-      const g = getGarage(c);
-      const maxS = expectedMaxStars(c, g);
-      overrides[c.id] = { ...g, own: true, st: maxS, max: true, nbp: null, nst: null };
-    }
-    saveOverrides();
-    state.auditFilter = "ALL";
-    render();
-    showToast("已全部设为已拥有满星！现在把少数没解锁的改一下就行");
+    openConfirmModal(
+      "老玩家反选：一键全标已拥有",
+      "将全部 353 辆车先设为「已拥有(满星)」，之后你只需在「全部车辆」里把少数没有的车点成「未拥有」或改星级即可。确认吗？",
+      () => {
+        for (const c of RAW_DATA.cars) {
+          const g = getGarage(c);
+          const maxS = expectedMaxStars(c, g);
+          overrides[c.id] = { ...g, own: true, st: maxS, max: true, nbp: null, nst: null };
+        }
+        saveOverrides();
+        state.auditFilter = "ALL";
+        render();
+        showToast("已全部设为已拥有满星！现在把少数没解锁的改一下就行");
+      }
+    );
   });
 }
 
@@ -2760,12 +2780,39 @@ document.getElementById("btnQuickEdit").addEventListener("click", () => {
   showToast(state.quickEdit ? "已开启快捷改星：直接点行内 1★~6★/满星 即可实时更新全站！" : "已关闭快捷改星模式");
 });
 
+let _confirmAction = null;
+function openConfirmModal(title, body, onOk) {
+  document.getElementById("cmTitle").textContent = title;
+  document.getElementById("cmBody").textContent = body;
+  _confirmAction = onOk;
+  document.getElementById("confirmModal").classList.add("open");
+}
+function closeConfirmModal() {
+  document.getElementById("confirmModal").classList.remove("open");
+  _confirmAction = null;
+}
+document.getElementById("cmClose").addEventListener("click", closeConfirmModal);
+document.getElementById("cmCancel").addEventListener("click", closeConfirmModal);
+document.getElementById("confirmModal").addEventListener("click", e => { if (e.target.id === "confirmModal") closeConfirmModal(); });
+document.getElementById("cmOk").addEventListener("click", () => {
+  const fn = _confirmAction;
+  closeConfirmModal();
+  if (fn) fn();
+});
+
 document.getElementById("btnResetAll").addEventListener("click", () => {
-  if (!confirm("确定清空你在网页里手动改过的进度，恢复为最新一次扫描的小程序车库快照吗？")) return;
-  overrides = {};
-  saveOverrides();
-  render();
-  showToast("已恢复为最新扫描快照");
+  openConfirmModal(
+    IS_SHARE ? "清空本地车库记录" : "恢复初始车库快照",
+    IS_SHARE
+      ? "确定清空你在本机浏览器录入的全部车库进度，恢复为从零开始吗？"
+      : "确定清空你在网页里手动改过的进度，恢复为最新一次保存的 301 辆车库快照吗？",
+    () => {
+      overrides = {};
+      saveOverrides();
+      render();
+      showToast(IS_SHARE ? "已清空车库记录" : "已恢复为最新车库快照");
+    }
+  );
 });
 
 document.getElementById("btnTheme").addEventListener("click", () => {
