@@ -1833,6 +1833,29 @@ function quickSetGarage(carId, val) {
   showToast(`已实时更新 ${car.zh || car.en} → ${val === "0" ? "未拥有" : (val === "max" ? maxS + "★ 满星" : val + "★")}（全站榜单/万能卡已同步）`);
 }
 
+function bindSearchInput(id, stateKey) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  let composing = false;
+  const apply = () => {
+    const pos = el.selectionStart != null ? el.selectionStart : el.value.length;
+    state[stateKey] = el.value;
+    render();
+    const next = document.getElementById(id);
+    if (next) {
+      next.focus();
+      const p = Math.min(pos, next.value.length);
+      try { next.setSelectionRange(p, p); } catch {}
+    }
+  };
+  el.addEventListener("compositionstart", () => { composing = true; });
+  el.addEventListener("compositionend", () => { composing = false; apply(); });
+  el.addEventListener("input", e => {
+    if (composing || e.isComposing) return;
+    apply();
+  });
+}
+
 function bindDynamicEvents() {
   const wbQ = document.getElementById("wbQuick");
   if (wbQ) wbQ.onclick = () => { state.quickEdit = true; render(); showToast("已开启快捷改星：直接点行内星级按钮即可录入！"); };
@@ -1889,8 +1912,7 @@ function bindDynamicEvents() {
   document.querySelectorAll("[data-mpview]").forEach(el => {
     el.addEventListener("click", () => { state.mpView = el.dataset.mpview; render(); });
   });
-  const mpS = document.getElementById("mpSearch");
-  if (mpS) mpS.addEventListener("input", e => { state.mpSearch = e.target.value; render(); document.getElementById("mpSearch").focus(); });
+  bindSearchInput("mpSearch", "mpSearch");
   const mpC = document.getElementById("mpClassSel");
   if (mpC) mpC.addEventListener("change", e => { state.mpClass = e.target.value; render(); });
   const mpT = document.getElementById("mpTierSel");
@@ -1907,8 +1929,7 @@ function bindDynamicEvents() {
   document.querySelectorAll("[data-clsview]").forEach(el => {
     el.addEventListener("click", () => { state.clsView = el.dataset.clsview; render(); });
   });
-  const cS = document.getElementById("clsSearch");
-  if (cS) cS.addEventListener("input", e => { state.clsSearch = e.target.value; render(); document.getElementById("clsSearch").focus(); });
+  bindSearchInput("clsSearch", "clsSearch");
   const cL = document.getElementById("clsLgSel");
   if (cL) cL.addEventListener("change", e => { state.clsLeague = e.target.value; render(); });
   const cT = document.getElementById("clsTierSel");
@@ -1925,8 +1946,7 @@ function bindDynamicEvents() {
   document.querySelectorAll("[data-audcls]").forEach(el => {
     el.addEventListener("click", () => { state.auditClass = el.dataset.audcls; render(); });
   });
-  const audS = document.getElementById("audSearch");
-  if (audS) audS.addEventListener("input", e => { state.auditSearch = e.target.value; render(); document.getElementById("audSearch").focus(); });
+  bindSearchInput("audSearch", "auditSearch");
   const btnAll = document.getElementById("btnMarkAllOwned");
   if (btnAll) btnAll.addEventListener("click", () => {
     if (!confirm("将全部 353 辆车先设为「已拥有(满星)」，之后你只需在「全部车辆」里把少数没有的车点成「未拥有」或改星级即可。确认吗？")) return;
