@@ -1066,7 +1066,8 @@ function wildcardPriorityScore(car, g) {
 
 function renderWildcardView() {
   const all = RAW_DATA.cars;
-  const wcOrder = ["D", "C", "B", "A", "S", "R"];
+  const wcOrder = ["D", "C", "B", "A", "S"]; // R 级车游戏内没有万能卡
+  if (!wcOrder.includes(state.wcClass)) state.wcClass = "C";
 
   const clsPills = wcOrder.map(cl => {
     const cnt = all.filter(c => {
