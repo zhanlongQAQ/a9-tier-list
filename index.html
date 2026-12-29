@@ -4615,7 +4615,7 @@ function iosDecodeGrayDigits(gray, w, h, thr, dropLeftEdge, minScore) {
   return out;
 }
 
-function iosReadRankFromRGBA(cardImg) {
+function iosReadRankFromRGBA(cardImg, isGoldHint) {
   const { data, width: w, height: h } = cardImg;
   const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.055), Math.floor(h * 0.148), Math.floor(w * 0.405), Math.floor(h * 0.318));
   const up = iosResizeRGBA(cr, cr.width * 3, cr.height * 3);
@@ -4625,12 +4625,43 @@ function iosReadRankFromRGBA(cardImg) {
     const [hh, ss, vv] = iosRgbToHsv(ud[i * 4], ud[i * 4 + 1], ud[i * 4 + 2]);
     H[i] = hh; S[i] = ss; V[i] = vv;
   }
-  const midVals = [];
+  const midVals = [], midSats = [];
   for (let y = Math.floor(ih * 0.30); y < Math.floor(ih * 0.75); y++) {
-    for (let x = Math.floor(iw * 0.10); x < Math.floor(iw * 0.85); x++) midVals.push(V[y * iw + x]);
+    for (let x = Math.floor(iw * 0.10); x < Math.floor(iw * 0.85); x++) {
+      midVals.push(V[y * iw + x]);
+      midSats.push(S[y * iw + x]);
+    }
+  }
+  const medV = iosPercentile(midVals, 50), medS = iosPercentile(midSats, 50);
+  // 金车专用分支：金车性能分是「高饱和金褐底 + 纯白单数字（如 1,381 / 3,433）」
+  const looksGoldBox = Boolean(isGoldHint) || (medS >= 0.45 && medV >= 0.52);
+  if (looksGoldBox) {
+    const gCr = iosCropRGBA(data, w, h, Math.floor(w * 0.055), Math.floor(h * 0.148), Math.floor(w * 0.285), Math.floor(h * 0.318));
+    const gUp = iosResizeRGBA(gCr, gCr.width * 3, gCr.height * 3);
+    const giw = gUp.width, gih = gUp.height, gud = gUp.data;
+    const gScore = new Float32Array(giw * gih);
+    for (let i = 0; i < giw * gih; i++) {
+      const [, ss, vv] = iosRgbToHsv(gud[i * 4], gud[i * 4 + 1], gud[i * 4 + 2]);
+      gScore[i] = vv - 0.90 * ss;
+    }
+    const glo = iosPercentile(gScore, 55), ghi = Math.max(iosPercentile(gScore, 97), 0.45);
+    const gden = Math.max(ghi - glo, 0.15);
+    let gg = new Uint8Array(giw * gih);
+    for (let i = 0; i < giw * gih; i++) {
+      let n = (gScore[i] - glo) / gden;
+      if (n < 0) n = 0; else if (n > 1) n = 1;
+      gg[i] = Math.round(255 * (1 - n));
+    }
+    gg = iosRemoveBorderCC(gg, giw, gih, 165);
+    const gRaw = iosDecodeGrayDigits(gg, giw, gih, 155, false, 0.56);
+    const gm1 = gRaw.match(/(\d{4})/);
+    if (gm1) {
+      const v = parseInt(gm1[1], 10);
+      if (v >= 900 && v <= 6500) return { cur: v, max: v, raw: gRaw };
+    }
   }
   let g, gw = iw, gh = ih;
-  if (iosPercentile(midVals, 50) > 0.65) {
+  if (medV > 0.65 && medS < 0.45) {
     const boxRows = [];
     for (let y = 0; y < ih; y++) {
       let wh = 0;
@@ -4728,21 +4759,52 @@ function iosSeqSim(a, b) {
 
 function iosBuildCarMatchIndex() {
   if (iosScanState.carMatchIndex) return iosScanState.carMatchIndex;
-  const twoWordBrands = new Set(["aston", "mercedes-benz", "alfa", "land", "rolls", "pininfarina", "apollo", "ford"]);
+  const multiPrefixes = [
+    "automobili pininfarina", "lego technic", "mercedes-benz mercedes-amg",
+    "mercedes-benz", "aston martin", "alfa romeo", "land rover",
+    "rolls royce", "ats automobili", "art machines by",
+  ];
+  const twoWordBrands = new Set(["aston", "mercedes-benz", "alfa", "land", "rolls", "pininfarina", "apollo", "ford", "lego", "automobili", "ats"]);
+  const extraAliases = {
+    "ART MACHINES by Jannarelly": ["Jannarelly Design-1", "Design-1", "Jannarelly"],
+    "Chevrolet Camaro ZL1 50TH": ["Camaro ZL1 50th Edition", "Camaro 50th Edition"],
+    "Porsche 911 50 Years Porsche Design": ["911 50 Years", "Porsche 911 50 Years", "911 Targa 50 Years"],
+    "LEGO Technic Aston Martin": ["LEGO Technic Aston Martin Valkyrie", "LEGO Aston Martin Valkyrie"],
+    "Ford Mustang RTR spec 5 10th": ["Mustang RTR Spec 5", "Mustang RTR 10th"],
+    "Mercedes-Benz Mercedes-AMG GT Black Series": ["Mercedes-AMG GT Black Series", "AMG GT Black Series", "GT Black Series"],
+    "Chevrolet Corvette Grand Sport Halloween": ["Corvette Grand Sport Halloween", "Grand Sport Halloween"],
+    "Automobili Pininfarina Battista Nino Farina": ["Pininfarina Battista Nino Farina", "Battista Nino Farina"],
+  };
   iosScanState.carMatchIndex = RAW_DATA.cars.map(c => {
+    const enLow = c.en.toLowerCase();
     const parts = c.en.split(/\s+/);
     const m1 = parts.length >= 2 ? parts.slice(1).join(" ") : c.en;
     const m2 = (parts.length >= 3 && twoWordBrands.has(parts[0].toLowerCase())) ? parts.slice(2).join(" ") : m1;
-    const keys = [...new Set([iosNormKey(c.en), iosNormKey(m1), iosNormKey(m2)])].filter(k => k.length >= 2);
-    const fkeys = [...new Set([iosOcrFuzzyKey(c.en), iosOcrFuzzyKey(m1), iosOcrFuzzyKey(m2)])].filter(k => k.length >= 2);
-    return { car: c, keys, fkeys };
+    const rawList = [c.en, m1, m2];
+    const brandSet = new Set();
+    if (parts[0]) brandSet.add(iosNormKey(parts[0]));
+    for (const mp of multiPrefixes) {
+      if (enLow.startsWith(mp + " ")) {
+        brandSet.add(iosNormKey(mp));
+        const stripped = c.en.slice(mp.length + 1).trim();
+        if (stripped) rawList.push(stripped);
+      }
+    }
+    if (extraAliases[c.en]) rawList.push(...extraAliases[c.en]);
+    const keys = [...new Set(rawList.map(iosNormKey))].filter(k => k.length >= 2);
+    const fkeys = [...new Set(rawList.map(iosOcrFuzzyKey))].filter(k => k.length >= 2);
+    const brands = [...brandSet].filter(b => b.length >= 3);
+    const fbrands = [...new Set(brands.map(iosOcrFuzzyKey))];
+    return { car: c, keys, fkeys, brands, fbrands };
   });
   return iosScanState.carMatchIndex;
 }
 
-function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
-  const q = iosNormKey(ocrText);
-  const qf = iosOcrFuzzyKey(ocrText);
+function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
+  const qRaw = iosNormKey(ocrText);
+  const qfRaw = iosOcrFuzzyKey(ocrText);
+  const q = qRaw.replace(/edition$/i, "") || qRaw;
+  const qf = qfRaw.replace(/edition$/i, "") || qfRaw;
   if (q.length < 2) return { car: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "识别文本过短" };
   const idx = iosBuildCarMatchIndex();
   const scored = [];
@@ -4751,40 +4813,55 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
     let isExactKey = false;
     for (const k of entry.keys) {
       let s;
-      if (q === k) { s = 1.0; isExactKey = true; }
+      if (q === k || qRaw === k) { s = 1.0; isExactKey = true; }
       else if (q.length >= 3 && k.includes(q)) {
         // 按覆盖比例打分，避免短词（如 911）虚高到 92%+
         s = 0.62 + 0.30 * (q.length / k.length);
       } else if (k.length >= 4 && q.includes(k)) {
         s = 0.72 + 0.22 * (k.length / q.length);
       } else {
-        s = iosSeqSim(q, k);
+        s = Math.max(iosSeqSim(q, k), iosSeqSim(qRaw, k));
       }
       if (s > sBest) sBest = s;
     }
     for (const fk of entry.fkeys) {
       let s;
-      if (qf === fk) { s = 0.98; isExactKey = true; }
+      if (qf === fk || qfRaw === fk) { s = 0.98; isExactKey = true; }
       else if (qf.length >= 3 && fk.includes(qf)) {
         s = (0.60 + 0.30 * (qf.length / fk.length));
       } else if (fk.length >= 4 && qf.includes(fk)) {
         s = (0.70 + 0.22 * (fk.length / qf.length));
       } else {
-        s = iosSeqSim(qf, fk) * 0.98;
+        s = Math.max(iosSeqSim(qf, fk), iosSeqSim(qfRaw, fk)) * 0.98;
       }
       if (s > sBest) sBest = s;
     }
+    const brandHit = entry.brands.some(b => (b.length >= 4 && (q.includes(b) || qRaw.includes(b))) || (b.length === 3 && (q === b || q.startsWith(b))))
+      || entry.fbrands.some(fb => (fb.length >= 4 && (qf.includes(fb) || qfRaw.includes(fb))) || (fb.length === 3 && (qf === fb || qf.startsWith(fb))));
     let sc = sBest;
     if (ocrCls && ["D", "C", "B", "A", "S", "R"].includes(ocrCls)) {
       sc += entry.car.cls === ocrCls ? 0.05 : -0.10;
     }
     if (starMaxRank && entry.car.rank > 0) {
-      if (starMaxRank > entry.car.rank + 40) sc -= 0.55;
-      else if (starMaxRank < entry.car.rank * 0.56) sc -= 0.55;
-      else if (Math.abs(starMaxRank - entry.car.rank) <= 8) sc += 0.08;
+      if (isExactMax) {
+        const diff = Math.abs(starMaxRank - entry.car.rank);
+        if (diff > 35) sc -= 0.75;
+        else if (diff <= 8) {
+          sc += 0.14;
+          // 品牌 + 满改分精确吻合（全库 349/353 唯一；极少数同品牌同分双车会自动并列触发歧义拦截）
+          if (brandHit) sc = Math.max(sc, 0.94);
+        }
+      } else {
+        if (starMaxRank > entry.car.rank + 40) sc -= 0.55;
+        else if (starMaxRank < entry.car.rank * 0.56) sc -= 0.55;
+        else if (Math.abs(starMaxRank - entry.car.rank) <= 6) {
+          sc += brandHit ? 0.18 : 0.08;
+          if (brandHit && q.length >= 4) sc = Math.max(sc, 0.90);
+        }
+      }
     }
     if (sc >= 0.55) {
-      scored.push({ car: entry.car, score: Math.min(1, sc), isExactKey });
+      scored.push({ car: entry.car, score: Math.min(1, sc), isExactKey, brandHit });
     }
   }
   scored.sort((a, b) => (b.score - a.score) || (b.car.rank - a.car.rank));
@@ -4795,7 +4872,8 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
   const top2 = scored[1] || null;
   const gap = top2 ? (top1.score - top2.score) : 1.0;
   const closeCands = scored.filter(x => x.score >= top1.score - 0.08).slice(0, 8);
-  const shortAmbig = q.length <= 3 && (!top1.isExactKey || gap < 0.12);
+  const rankExactResolved = Boolean(starMaxRank && top1.car.rank > 0 && Math.abs(starMaxRank - top1.car.rank) <= 8 && gap >= 0.12 && top1.score >= 0.90);
+  const shortAmbig = q.length <= 3 && !rankExactResolved && (!top1.isExactKey || gap < 0.12);
   const ambiguous = (closeCands.length >= 2 && gap < 0.08) || shortAmbig;
 
   if (ambiguous) {
@@ -5034,8 +5112,9 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
 
 function iosPrepNameCanvas(cardImg, scale, tallMode) {
   const { data, width: w, height: h } = cardImg;
-  const yStartFrac = tallMode ? 0.595 : 0.625;
-  const yEndFrac = tallMode ? 0.775 : 0.742;
+  // tallMode 覆盖顶部品牌行(y=0.560)至多行超长车名底边(y=0.788)，配合 PSM 6 读取品牌+2~3行车名
+  const yStartFrac = tallMode ? 0.560 : 0.625;
+  const yEndFrac = tallMode ? 0.788 : 0.742;
   const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * yStartFrac), Math.floor(w * 0.958), Math.floor(h * yEndFrac));
   const up = iosResizeRGBA(cr, cr.width * scale, cr.height * scale);
   const iw = up.width, ih = up.height, ud = up.data;
@@ -5340,9 +5419,13 @@ function iosSmallFrameMean(sm) {
   return sum / Math.max(1, (sm.length / 4) * 3);
 }
 
-async function iosRecognizeCanvasSafe(worker, canvas, timeoutMs = 8000) {
+async function iosRecognizeCanvasSafe(worker, canvas, timeoutMs = 8000, psm) {
   if (!worker || iosScanState.aborted) return "";
   try {
+    if (psm && typeof worker.setParameters === "function" && worker.__lastPsm !== psm) {
+      await iosRaceTimeoutOrAbort(worker.setParameters({ tessedit_pageseg_mode: String(psm) }), 2500, "ocr_psm_timeout");
+      worker.__lastPsm = psm;
+    }
     const res = await iosRaceTimeoutOrAbort(worker.recognize(canvas), timeoutMs, "ocr_timeout");
     return String(res?.data?.text || "").replace(/\s+/g, " ").trim();
   } catch (err) {
@@ -5365,8 +5448,9 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
     counters.cards++;
     const cardImg = iosCropRGBA(fr.rgba, fr.W, fr.H, x1, y1, x2, y2);
     const vis = iosAnalyzeCardVisuals(cardImg);
-    const rk = iosReadRankFromRGBA(cardImg);
+    const rk = iosReadRankFromRGBA(cardImg, vis.isGold);
     const bp = iosReadBpFromRGBA(cardImg);
+    const isExactMax = Boolean(vis.isGold || vis.isMaxBadge);
 
     let rawName = "";
     let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
@@ -5375,7 +5459,7 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
     let cacheAccepted = false;
     if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88 && cached.rawName) {
       // 用当前卡面实读性能分复验缓存车名，有任何歧义或分差不符立即回退重新 OCR
-      const reMatch = iosMatchCarName(cached.rawName, "", rk.max);
+      const reMatch = iosMatchCarName(cached.rawName, "", rk.max, isExactMax);
       if (reMatch.car && !reMatch.ambiguous && reMatch.car.id === cached.match.car.id && reMatch.conf >= 0.88 && iosRankConsistentWithCar(reMatch.car, rk.max, vis.isGold)) {
         bestMatch = reMatch;
         rawName = cached.rawName;
@@ -5386,23 +5470,31 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
       const activeWorker = iosScanState.ocrWorker || worker;
       if (activeWorker) {
         const c3 = iosPrepNameCanvas(cardImg, 3, false);
-        const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000);
+        const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000, "7");
         if (iosScanState.aborted) break;
-        const m3 = iosMatchCarName(t3, "", rk.max);
+        const m3 = iosMatchCarName(t3, "", rk.max, isExactMax);
         if (t3) rawName = t3;
         if (m3.car || m3.ambiguous) bestMatch = m3;
-        if (!bestMatch.car || bestMatch.conf < 0.85) {
+        if (!bestMatch.car || bestMatch.conf < 0.85 || bestMatch.ambiguous) {
           const w2 = iosScanState.ocrWorker || worker;
           if (w2 && !iosScanState.aborted) {
-            const c5 = iosPrepNameCanvas(cardImg, 5, true);
-            const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000);
+            const c5 = iosPrepNameCanvas(cardImg, 4, true);
+            const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000, "6");
             if (iosScanState.aborted) break;
-            const m5 = iosMatchCarName(t5, "", rk.max);
-            if ((m5.car && (!bestMatch.car || m5.conf > bestMatch.conf)) || (!bestMatch.car && m5.ambiguous && !bestMatch.ambiguous)) {
-              bestMatch = m5;
-              if (t5) rawName = t5;
-            } else if (!rawName && t5) {
-              rawName = t5;
+            const m5 = iosMatchCarName(t5, "", rk.max, isExactMax);
+            let pickM = m5, pickTxt = t5;
+            if (t5 && t3 && !t5.toLowerCase().includes(t3.toLowerCase())) {
+              const mCombo = iosMatchCarName(`${t5} ${t3}`, "", rk.max, isExactMax);
+              if (mCombo.car && (!pickM.car || mCombo.conf > pickM.conf)) {
+                pickM = mCombo;
+                pickTxt = `${t5} ${t3}`;
+              }
+            }
+            if ((pickM.car && (!bestMatch.car || pickM.conf > bestMatch.conf)) || (!bestMatch.car && pickM.ambiguous && !bestMatch.ambiguous)) {
+              bestMatch = pickM;
+              if (pickTxt) rawName = pickTxt;
+            } else if (!rawName && pickTxt) {
+              rawName = pickTxt;
             }
           }
         }
