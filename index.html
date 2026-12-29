@@ -4208,7 +4208,7 @@ function iosFindDarkRuns(profile, thresh, minLen) {
 function iosLooksLikeGarageCard(cardImg) {
   const { data, width: w, height: h } = cardImg;
   if (w < 120 || h < 55) return false;
-  // 1) 整卡亮度方差校验：过滤纯白/纯灰/纯黑/渐变色块等非车库画面
+  // 1) 整卡亮度与方差校验：过滤纯白/纯灰/纯黑/渐变色块等非车库图，同时兼容金车/满星/R级红底/暗底缺钥匙车
   let sum = 0, sumSq = 0, cnt = 0;
   for (let y = 4; y < h - 4; y += 3) {
     for (let x = 4; x < w - 4; x += 3) {
@@ -4222,42 +4222,18 @@ function iosLooksLikeGarageCard(cardImg) {
   const std = Math.sqrt(Math.max(0, sumSq / cnt - mean * mean));
   if (mean < 22 || std < 18) return false;
 
-  // 2) 右侧蓝图卡特征校验：白/浅灰车名条 (y=0.63..0.72) 必须明显亮于下方黑缝 (y=0.74..0.80) 或内部具备明显边缘纹理
-  const nx0 = Math.floor(w * 0.70), nx1 = Math.floor(w * 0.94);
-  const ny0 = Math.floor(h * 0.63), ny1 = Math.floor(h * 0.72);
-  const gy0 = Math.floor(h * 0.74), gy1 = Math.floor(h * 0.80);
-  let nameSum = 0, nameCnt = 0, gapSum = 0, gapCnt = 0;
-  for (let y = ny0; y < ny1; y++) {
-    for (let x = nx0; x < nx1; x += 2) {
-      const o = (y * w + x) * 4;
-      nameSum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-      nameCnt++;
-    }
-  }
-  for (let y = gy0; y < gy1; y++) {
-    for (let x = nx0; x < nx1; x += 2) {
-      const o = (y * w + x) * 4;
-      gapSum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
-      gapCnt++;
-    }
-  }
-  const nameMean = nameSum / Math.max(1, nameCnt);
-  const gapMean = gapSum / Math.max(1, gapCnt);
-  const hasBlueprintStrip = (nameMean - gapMean) >= 18 && nameMean >= 75;
-
-  // 3) 边缘梯度密度校验（真实游戏车卡包含文字/车辆轮廓/分数框，梯度比例远高于纯色/模糊图）
+  // 2) 边缘梯度密度校验（真实游戏车卡包含车体/文字/边框，梯度显著高于纯色或平滑渐变）
   let edgeHits = 0, edgeTot = 0;
   for (let y = 4; y < h - 4; y += 3) {
     for (let x = 4; x < w - 6; x += 3) {
       const o1 = (y * w + x) * 4;
       const o2 = (y * w + x + 2) * 4;
       const d = Math.abs(data[o1] - data[o2]) + Math.abs(data[o1 + 1] - data[o2 + 1]) + Math.abs(data[o1 + 2] - data[o2 + 2]);
-      if (d > 48) edgeHits++;
+      if (d > 42) edgeHits++;
       edgeTot++;
     }
   }
-  const edgeRatio = edgeHits / Math.max(1, edgeTot);
-  return hasBlueprintStrip && edgeRatio >= 0.06;
+  return (edgeHits / Math.max(1, edgeTot)) >= 0.05;
 }
 
 function iosDetectCardBoxes(rgba, W, H) {
@@ -4266,23 +4242,25 @@ function iosDetectCardBoxes(rgba, W, H) {
   const yEnd = Math.floor(H * 0.99);
   const xStart = Math.floor(W * 0.04);
   const xEnd = Math.floor(W * 0.94);
-  const xSpan = Math.max(1, xEnd - xStart);
+  const xStep = Math.max(1, Math.floor((xEnd - xStart) / 160));
   const rowProf = new Float32Array(Math.max(1, yEnd - yStart));
+  const rowSample = [];
   for (let y = yStart; y < yEnd; y++) {
-    let sum = 0;
-    let off = (y * W + xStart) * 4;
-    for (let x = xStart; x < xEnd; x++) {
-      sum += rgba[off] + rgba[off + 1] + rgba[off + 2];
-      off += 4;
+    rowSample.length = 0;
+    for (let x = xStart; x < xEnd; x += xStep) {
+      const off = (y * W + x) * 4;
+      rowSample.push((rgba[off] + rgba[off + 1] + rgba[off + 2]) / 3);
     }
-    rowProf[y - yStart] = sum / (xSpan * 3);
+    rowSample.sort((a, b) => a - b);
+    // 按宽向 90 分位取值：即使同排大部分是暗底缺钥匙车，也能精准贴合卡片顶部星级边沿（不切掉顶行黄星）
+    rowProf[y - yStart] = rowSample[Math.min(rowSample.length - 1, Math.floor(rowSample.length * 0.90))] || 0;
   }
-  // 必须存在真实的深色行间隙（非纯白/纯灰/纯黑平图）
-  const p18 = iosPercentile(rowProf, 18);
+  // 使用 p10（1566×720 暗行缝仅占 16.9% 高度，p18 会落进亮卡片导致误杀亮帧！）
+  const p10 = iosPercentile(rowProf, 10);
   const p82 = iosPercentile(rowProf, 82);
-  if (p18 > 65.0 || (p82 - p18) < 16.0) return [];
+  if (p10 > 65.0 || (p82 - p10) < 20.0) return [];
 
-  const threshY = Math.min(46.0, p18 + 8.0);
+  const threshY = Math.min(56.0, p10 + 20.0);
   const rawRuns = iosFindDarkRuns(rowProf, threshY, Math.max(4, Math.floor(H * 0.012)));
   const hRuns = rawRuns.map(([s, e]) => [s + yStart, e + yStart]);
 
@@ -4294,34 +4272,32 @@ function iosDetectCardBoxes(rgba, W, H) {
       const b2 = pts[i + 1][0] - 1;
       const bh = b2 - b1;
       if (bh >= Math.floor(H * 0.22) && bh <= Math.floor(H * 0.40)) {
-        // 确认该行亮带明显亮于行间隙
         let bandSum = 0, bandCnt = 0;
         for (let yy = b1; yy < b2; yy++) {
           const ri = yy - yStart;
           if (ri >= 0 && ri < rowProf.length) { bandSum += rowProf[ri]; bandCnt++; }
         }
-        if (bandCnt > 0 && (bandSum / bandCnt) - p18 >= 15.0) bands.push([b1, b2]);
+        if (bandCnt > 0 && (bandSum / bandCnt) - p10 >= 18.0) bands.push([b1, b2 - 1]);
       }
     }
   }
-  // 绝不硬套固定比例裁切非车库画面
-  if (bands.length < 2) return [];
+  if (!bands.length) return [];
   bands = bands.slice(0, 2);
 
-  const cardH = Math.round(((bands[0][1] - bands[0][0]) + (bands[1][1] - bands[1][0])) / 2);
+  const cardH = Math.round(bands.reduce((acc, b) => acc + (b[1] - b[0]), 0) / bands.length);
   const estCardW = cardH * 2.005;
   const estPeriod = cardH * 2.092;
 
   const gutterScore = new Float32Array(W);
-  const r1y0 = bands[0][0] + 6, r1y1 = Math.max(r1y0 + 1, bands[0][1] - 6);
-  const r2y0 = bands[1][0] + 6, r2y1 = Math.max(r2y0 + 1, bands[1][1] - 6);
-  const r1n = (r1y1 - r1y0) * 3, r2n = (r2y1 - r2y0) * 3;
   for (let x = 0; x < W; x++) {
-    let s1 = 0, s2 = 0;
-    for (let y = r1y0; y < r1y1; y++) { const o = (y * W + x) * 4; s1 += rgba[o] + rgba[o + 1] + rgba[o + 2]; }
-    for (let y = r2y0; y < r2y1; y++) { const o = (y * W + x) * 4; s2 += rgba[o] + rgba[o + 1] + rgba[o + 2]; }
-    const m1 = s1 / r1n, m2 = s2 / r2n;
-    const jt = m1 > m2 ? m1 : m2;
+    let jt = 0;
+    for (const [b1, b2] of bands) {
+      const y0 = b1 + 6, y1 = Math.max(y0 + 1, b2 - 6);
+      let s = 0;
+      for (let y = y0; y < y1; y++) { const o = (y * W + x) * 4; s += rgba[o] + rgba[o + 1] + rgba[o + 2]; }
+      const m = s / ((y1 - y0) * 3);
+      if (m > jt) jt = m;
+    }
     gutterScore[x] = jt >= 48 ? 0 : (48 - jt);
   }
 
@@ -4347,7 +4323,6 @@ function iosDetectCardBoxes(rgba, W, H) {
       if (sc > bestScore) { bestScore = sc; bestPhase = ph; bestPeriod = per; }
     }
   }
-  // 必须检测到真实的列间暗槽（纯色或无卡槽画面 bestScore≈0，直接拒绝）
   if (bestScore < 10.0) return [];
 
   const gutters = [];
@@ -4403,14 +4378,13 @@ function iosResizeRGBA(src, dstW, dstH) {
 
 function iosAnalyzeCardVisuals(cardImg) {
   const { data, width: w, height: h } = cardImg;
-  // 1) Ownership: rank white box + bright blue bg
-  const rx0 = Math.floor(w * 0.06), rx1 = Math.floor(w * 0.38);
-  const ry0 = Math.floor(h * 0.19), ry1 = Math.floor(h * 0.32);
+  // 1) 性能分白框亮度 + 卡片主背景色（兼容蓝底、R级红底、金车橙金底）
+  const rx0 = Math.floor(w * 0.05), rx1 = Math.floor(w * 0.38);
+  const ry0 = Math.floor(h * 0.18), ry1 = Math.floor(h * 0.32);
   let whCnt = 0, whTot = 0;
   for (let y = ry0; y < ry1; y++) {
     for (let x = rx0; x < rx1; x++) {
       const o = (y * w + x) * 4;
-      // 使用 >175 兼容 iPhone 录屏 H.264/HEVC yuv420p 压缩后白字/白框轻微降亮（未拥有暗框仍为 0.000）
       if (data[o] > 175 && data[o + 1] > 175 && data[o + 2] > 175) whCnt++;
       whTot++;
     }
@@ -4418,50 +4392,45 @@ function iosAnalyzeCardVisuals(cardImg) {
   const whiteRatio = whCnt / Math.max(1, whTot);
 
   const bx0 = Math.floor(w * 0.03), bx1 = Math.floor(w * 0.62);
-  const by0 = Math.floor(h * 0.34), by1 = Math.floor(h * 0.88);
-  let blCnt = 0, blTot = 0;
+  const by0 = Math.floor(h * 0.30), by1 = Math.floor(h * 0.86);
+  let blCnt = 0, redCnt = 0, goldCnt = 0, bgTot = 0;
   for (let y = by0; y < by1; y++) {
     for (let x = bx0; x < bx1; x++) {
       const o = (y * w + x) * 4;
       const [hh, ss, vv] = iosRgbToHsv(data[o], data[o + 1], data[o + 2]);
       if (hh >= 190 && hh <= 230 && ss >= 0.45 && vv >= 0.38) blCnt++;
-      blTot++;
+      if ((hh >= 348 || hh <= 14) && ss >= 0.48 && vv >= 0.40) redCnt++;
+      if (hh >= 28 && hh <= 56 && ss >= 0.52 && vv >= 0.58) goldCnt++;
+      bgTot++;
     }
   }
-  const blueRatio = blCnt / Math.max(1, blTot);
-  const owned = whiteRatio >= 0.22 || (blueRatio >= 0.20 && whiteRatio >= 0.09);
+  const blueRatio = blCnt / Math.max(1, bgTot);
+  const redRatio = redCnt / Math.max(1, bgTot);
+  const goldRatio = goldCnt / Math.max(1, bgTot);
 
-  // 2) Key icon ratio (unowned key-locked cars: ~0.095-0.105 vs non-key: ~0.000)
-  const kx0 = Math.floor(w * 0.40), kx1 = Math.floor(w * 0.58);
-  const ky0 = Math.floor(h * 0.22), ky1 = Math.floor(h * 0.64);
-  let kCnt = 0, kTot = 0;
-  for (let y = ky0; y < ky1; y++) {
-    for (let x = kx0; x < kx1; x++) {
-      const o = (y * w + x) * 4;
-      if (data[o] > 190 && data[o + 1] > 190 && data[o + 2] > 190) kCnt++;
-      kTot++;
-    }
-  }
-  const keyRatio = kCnt / Math.max(1, kTot);
-  const isKeyLocked = !owned && keyRatio >= 0.055;
-
-  // 3) Pink promo banner detection
-  const px0 = Math.floor(w * 0.02), px1 = Math.floor(w * 0.56);
-  const py0 = Math.floor(h * 0.02), py1 = Math.floor(h * 0.17);
-  let pCnt = 0, pTot = 0;
-  for (let y = py0; y < py1; y++) {
-    for (let x = px0; x < px1; x++) {
+  // 2) 右下角「最高」标区：金车为纯白大三角(brWh>=0.25)，满星非金车为亮黄「最高」标(brYel>=0.13)
+  const brx0 = Math.floor(w * 0.72), brx1 = Math.floor(w * 0.96);
+  const bry0 = Math.floor(h * 0.82), bry1 = Math.floor(h * 0.95);
+  let brYelCnt = 0, brWhCnt = 0, brTot = 0;
+  for (let y = bry0; y < bry1; y++) {
+    for (let x = brx0; x < brx1; x++) {
       const o = (y * w + x) * 4;
       const [hh, ss, vv] = iosRgbToHsv(data[o], data[o + 1], data[o + 2]);
-      if ((hh >= 310 || hh <= 14) && ss >= 0.45 && vv >= 0.55) pCnt++;
-      pTot++;
+      if (hh >= 42 && hh <= 66 && ss >= 0.55 && vv >= 0.70) brYelCnt++;
+      if (ss <= 0.20 && vv >= 0.80) brWhCnt++;
+      brTot++;
     }
   }
-  const promoBlocked = (pCnt / Math.max(1, pTot)) >= 0.22;
+  const brYel = brYelCnt / Math.max(1, brTot);
+  const brWh = brWhCnt / Math.max(1, brTot);
 
-  // 4) Geometric 6-slot yellow star counting (bright + dimmed key-locked stars)
+  const isGold = goldRatio >= 0.20 && brWh >= 0.25;
+  const isMaxBadge = !isGold && brYel >= 0.13;
+  const coloredBg = Math.max(blueRatio, redRatio, goldRatio);
+
+  // 3) 6 槽位黄星精准计数（兼容亮黄星与压暗缺钥匙星）
   let visStars = 0;
-  if (!promoBlocked) {
+  {
     const sy0 = Math.floor(h * 0.03), sy1 = Math.floor(h * 0.15);
     const slotStart = 0.022, slotPitch = 0.0405, slotW = 0.036;
     const minPx = Math.max(6, Math.round((sy1 - sy0) * (w * slotW) * 0.065));
@@ -4481,7 +4450,43 @@ function iosAnalyzeCardVisuals(cardImg) {
     }
   }
 
-  return { owned, isKeyLocked, promoBlocked, visStars, whiteRatio, blueRatio, keyRatio };
+  // 4) 严格洋红色促销横幅检测（实测洋红条 H≈341°, B-G≈+58；排除 R 级深红底渐变 H≈350°..4° 且可见黄星）
+  const px0 = Math.floor(w * 0.02), px1 = Math.floor(w * 0.56);
+  const py0 = Math.floor(h * 0.02), py1 = Math.floor(h * 0.17);
+  let pCnt = 0, pTot = 0;
+  for (let y = py0; y < py1; y++) {
+    for (let x = px0; x < px1; x++) {
+      const o = (y * w + x) * 4;
+      const r = data[o], g = data[o + 1], b = data[o + 2];
+      const [hh, ss, vv] = iosRgbToHsv(r, g, b);
+      if (hh >= 320 && hh <= 347 && ss >= 0.50 && vv >= 0.50 && (b - g) >= 32) pCnt++;
+      pTot++;
+    }
+  }
+  const promoBlocked = (pCnt / Math.max(1, pTot)) >= 0.20 && !(redRatio >= 0.22 && visStars >= 1);
+  if (promoBlocked) visStars = 0;
+
+  // 5) 缺钥匙圆环检测与综合拥有状态判断
+  const kx0 = Math.floor(w * 0.40), kx1 = Math.floor(w * 0.58);
+  const ky0 = Math.floor(h * 0.22), ky1 = Math.floor(h * 0.64);
+  let kCnt = 0, kTot = 0;
+  for (let y = ky0; y < ky1; y++) {
+    for (let x = kx0; x < kx1; x++) {
+      const o = (y * w + x) * 4;
+      if (data[o] > 190 && data[o + 1] > 190 && data[o + 2] > 190) kCnt++;
+      kTot++;
+    }
+  }
+  const keyRatio = kCnt / Math.max(1, kTot);
+
+  let owned = isGold || isMaxBadge || whiteRatio >= 0.14 || (coloredBg >= 0.20 && whiteRatio >= 0.07);
+  const isKeyLocked = !owned && keyRatio >= 0.055;
+  // 非钥匙车只要有 >=1 颗黄星且无钥匙圆环，必为已拥有（兼容特殊暗色/紫色卡底如 Lotus E-R9）
+  if (!owned && !isKeyLocked && !promoBlocked && visStars >= 1 && keyRatio < 0.045) {
+    owned = true;
+  }
+
+  return { owned, isGold, isMaxBadge, isKeyLocked, promoBlocked, visStars, whiteRatio, blueRatio, redRatio, goldRatio, coloredBg, keyRatio };
 }
 
 function iosGetDigitTemplates() {
@@ -4612,7 +4617,7 @@ function iosDecodeGrayDigits(gray, w, h, thr, dropLeftEdge, minScore) {
 
 function iosReadRankFromRGBA(cardImg) {
   const { data, width: w, height: h } = cardImg;
-  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.068), Math.floor(h * 0.148), Math.floor(w * 0.398), Math.floor(h * 0.318));
+  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.055), Math.floor(h * 0.148), Math.floor(w * 0.405), Math.floor(h * 0.318));
   const up = iosResizeRGBA(cr, cr.width * 3, cr.height * 3);
   const iw = up.width, ih = up.height, ud = up.data;
   const V = new Float32Array(iw * ih), S = new Float32Array(iw * ih), H = new Float32Array(iw * ih);
@@ -4645,7 +4650,7 @@ function iosReadRankFromRGBA(cardImg) {
   } else {
     const score = new Float32Array(iw * ih);
     for (let i = 0; i < iw * ih; i++) {
-      const pink = (H[i] >= 300 || H[i] <= 20) && S[i] >= 0.35;
+      const pink = H[i] >= 315 && H[i] <= 355 && S[i] >= 0.35;
       score[i] = pink ? 0 : V[i] * (1 - 0.5 * S[i]);
     }
     const lo = iosPercentile(score, 52), hi = iosPercentile(score, 97);
@@ -4664,12 +4669,18 @@ function iosReadRankFromRGBA(cardImg) {
     const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
     if (a >= 800 && a <= 6500 && b >= 800 && b <= 6500 && a <= b + 50) return { cur: a, max: b, raw };
   }
+  // 兼容金车单性能分显示（如 "3433" / "4114"）
+  const m1 = raw.match(/(\d{4})/);
+  if (m1) {
+    const v = parseInt(m1[1], 10);
+    if (v >= 900 && v <= 6500) return { cur: v, max: v, raw };
+  }
   return { cur: null, max: null, raw };
 }
 
 function iosReadBpFromRGBA(cardImg) {
   const { data, width: w, height: h } = cardImg;
-  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.785), Math.floor(h * 0.822), Math.floor(w * 0.955), Math.floor(h * 0.942));
+  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.780), Math.floor(h * 0.822), Math.floor(w * 0.955), Math.floor(h * 0.942));
   const up = iosResizeRGBA(cr, cr.width * 3, cr.height * 3);
   const iw = up.width, ih = up.height, ud = up.data;
   const score = new Float32Array(iw * ih);
@@ -4768,9 +4779,9 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
       sc += entry.car.cls === ocrCls ? 0.05 : -0.10;
     }
     if (starMaxRank && entry.car.rank > 0) {
-      if (starMaxRank > entry.car.rank + 35) sc -= 0.35;
-      else if (starMaxRank < entry.car.rank * 0.50) sc -= 0.28;
-      else if (Math.abs(starMaxRank - entry.car.rank) <= 8) sc += 0.05;
+      if (starMaxRank > entry.car.rank + 40) sc -= 0.55;
+      else if (starMaxRank < entry.car.rank * 0.56) sc -= 0.55;
+      else if (Math.abs(starMaxRank - entry.car.rank) <= 8) sc += 0.08;
     }
     if (sc >= 0.55) {
       scored.push({ car: entry.car, score: Math.min(1, sc), isExactKey });
@@ -4890,8 +4901,9 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
   const candidates = carMatch.candidates || [];
 
   // 分别评估车型、拥有状态、星级、图纸四项可信度
+  const coloredBg = vis.coloredBg != null ? vis.coloredBg : Math.max(vis.blueRatio || 0, vis.redRatio || 0, vis.goldRatio || 0);
   const ownHigh = vis.owned
-    ? (vis.whiteRatio >= 0.22 || (vis.blueRatio >= 0.20 && vis.whiteRatio >= 0.09))
+    ? Boolean(vis.isGold || vis.isMaxBadge || vis.whiteRatio >= 0.14 || (coloredBg >= 0.20 && vis.whiteRatio >= 0.07) || (!vis.isKeyLocked && !vis.promoBlocked && vis.visStars >= 1 && vis.keyRatio < 0.045))
     : (vis.isKeyLocked ? vis.keyRatio >= 0.055 : (vis.whiteRatio < 0.06));
   const fieldConf = {
     car: bestCar ? (bestConf >= 0.85 && !ambiguous ? "high" : "medium") : (ambiguous ? "ambiguous" : "none"),
@@ -4906,14 +4918,23 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
   const ms = bestCar ? getMaxStars(bestCar) : 6;
 
   if (bestCar) {
-    if (vis.promoBlocked) {
+    if (vis.isGold) {
+      stars = ms;
+      starSource = "gold_badge_exact";
+      starNote = `👑 金车卡底 + 白色「最高」角标 → 满改金车 ${ms}★`;
+      fieldConf.stars = "high";
+    } else if (vis.isMaxBadge) {
+      stars = ms;
+      starSource = "max_badge_exact";
+      starNote = `⭐ 右下角黄色「最高」角标 → 满星 ${ms}★`;
+      fieldConf.stars = "high";
+    } else if (vis.promoBlocked) {
       const inf = iosInferStarWhenPromo(bestCar, vis.owned, vis.isKeyLocked, rk.max, bp.req);
       stars = inf.stars;
       starSource = inf.source;
       starNote = inf.note;
       fieldConf.stars = inf.conf || "unknown";
     } else if (vis.owned && vis.visStars === 0) {
-      // 已拥有但未检测到黄星：尝试用性能分/图纸反推，若无证据则保持 unknown (stars=null)
       const inf = iosInferStarWhenPromo(bestCar, true, false, rk.max, bp.req);
       stars = inf.stars;
       starSource = inf.source;
@@ -4926,7 +4947,17 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
       fieldConf.stars = "high";
     }
   } else {
-    if (vis.promoBlocked) {
+    if (vis.isGold) {
+      stars = null;
+      starSource = "gold_badge_exact";
+      starNote = "👑 金车（选定车型后自动设为该车满改金车）";
+      fieldConf.stars = "unknown";
+    } else if (vis.isMaxBadge) {
+      stars = null;
+      starSource = "max_badge_exact";
+      starNote = "⭐ 满星车（选定车型后自动设为该车满星）";
+      fieldConf.stars = "unknown";
+    } else if (vis.promoBlocked) {
       stars = null;
       starSource = "needs_confirm";
       starNote = ambiguous
@@ -4968,6 +4999,8 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
     rawName: rawName || (iosScanState.ocrOffline ? "(离线模式：请手动选车)" : "(未能识出车名)"),
     matchConf: bestConf,
     owned: vis.owned,
+    isGold: Boolean(vis.isGold),
+    isMaxBadge: Boolean(vis.isMaxBadge),
     isKeyLocked: vis.isKeyLocked,
     promoBlocked: vis.promoBlocked,
     stars,
@@ -4987,8 +5020,9 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
 
 function iosPrepNameCanvas(cardImg, scale, tallMode) {
   const { data, width: w, height: h } = cardImg;
-  const yEndFrac = tallMode ? 0.775 : 0.728;
-  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * 0.625), Math.floor(w * 0.958), Math.floor(h * yEndFrac));
+  const yStartFrac = tallMode ? 0.595 : 0.625;
+  const yEndFrac = tallMode ? 0.775 : 0.742;
+  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * yStartFrac), Math.floor(w * 0.958), Math.floor(h * yEndFrac));
   const up = iosResizeRGBA(cr, cr.width * scale, cr.height * scale);
   const iw = up.width, ih = up.height, ud = up.data;
   const gray = new Float32Array(iw * ih);
@@ -5109,8 +5143,9 @@ async function iosEnsureOcrWorker(onStatus) {
 
 function iosMergeBestObs(existing, cand) {
   const rankKey = d => [
-    d.promoBlocked ? 0 : 1,
+    d.isGold ? 2 : (d.isMaxBadge ? 1 : 0),
     d.fieldConf && d.fieldConf.stars === "high" ? 2 : (d.fieldConf && d.fieldConf.stars === "inferred" ? 1 : 0),
+    d.promoBlocked ? 0 : 1,
     d.matchConf || 0,
     d.starMaxRank ? 1 : 0,
   ];
@@ -5149,13 +5184,38 @@ function iosBuildVideoSampleTimes(dur) {
   const d = Number(dur) || 0;
   if (d <= 0) return [];
   if (d <= 0.4) return [Math.max(0, Math.min(d * 0.5, d - 0.02))];
-  const step = Math.max(0.75, d / 75);
+  // 90秒录屏覆盖 353 辆车需 ~170-185 帧（约 0.5s/帧），避免滑屏跳过整页；流式处理只占 ~5MB 内存
+  const step = Math.max(0.45, d / 180);
   const t0 = Math.min(0.15, d * 0.15);
   const tEnd = Math.max(t0, d - 0.08);
   const times = [];
   for (let t = t0; t <= tEnd + 1e-6; t += step) times.push(Number(t.toFixed(3)));
   if (!times.length) times.push(Math.max(0, d * 0.5));
   return times;
+}
+
+function iosComputeNameFingerprint(cardImg) {
+  const { data, width: w, height: h } = cardImg;
+  const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * 0.61), Math.floor(w * 0.958), Math.floor(h * 0.745));
+  const sm = iosResizeRGBA(cr, 16, 8);
+  const fp = new Uint8Array(128);
+  for (let i = 0; i < 128; i++) {
+    fp[i] = Math.round(0.299 * sm.data[i * 4] + 0.587 * sm.data[i * 4 + 1] + 0.114 * sm.data[i * 4 + 2]);
+  }
+  return fp;
+}
+
+function iosFindCachedNameMatch(fp, cache) {
+  if (!cache || !cache.length) return null;
+  let best = null, bestMad = 13.5;
+  for (let ci = cache.length - 1; ci >= Math.max(0, cache.length - 48); ci--) {
+    const entry = cache[ci];
+    let diff = 0;
+    for (let i = 0; i < 128; i++) diff += Math.abs(fp[i] - entry.fp[i]);
+    const mad = diff / 128;
+    if (mad < bestMad) { bestMad = mad; best = entry; }
+  }
+  return best;
 }
 
 function iosSeekVideoSafe(video, targetTime, timeoutMs = 2200) {
@@ -5209,7 +5269,7 @@ async function iosRecognizeCanvasSafe(worker, canvas, timeoutMs = 8000) {
   }
 }
 
-async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters) {
+async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameCache) {
   const boxes = iosDetectCardBoxes(fr.rgba, fr.W, fr.H);
   counters.frames++;
   if (!boxes.length) {
@@ -5226,27 +5286,38 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters) {
 
     let rawName = "";
     let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
-    const activeWorker = iosScanState.ocrWorker || worker;
-    if (activeWorker) {
-      const c3 = iosPrepNameCanvas(cardImg, 3, false);
-      const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000);
-      if (iosScanState.aborted) break;
-      const m3 = iosMatchCarName(t3, "", rk.max);
-      if (t3) rawName = t3;
-      if (m3.car || m3.ambiguous) bestMatch = m3;
-      if (!bestMatch.car || bestMatch.conf < 0.85) {
-        const w2 = iosScanState.ocrWorker || worker;
-        if (w2 && !iosScanState.aborted) {
-          const c5 = iosPrepNameCanvas(cardImg, 5, true);
-          const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000);
-          if (iosScanState.aborted) break;
-          const m5 = iosMatchCarName(t5, "", rk.max);
-          if ((m5.car && (!bestMatch.car || m5.conf > bestMatch.conf)) || (!bestMatch.car && m5.ambiguous && !bestMatch.ambiguous)) {
-            bestMatch = m5;
-            if (t5) rawName = t5;
-          } else if (!rawName && t5) {
-            rawName = t5;
+    const fp = nameCache ? iosComputeNameFingerprint(cardImg) : null;
+    const cached = fp ? iosFindCachedNameMatch(fp, nameCache) : null;
+    if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88) {
+      bestMatch = cached.match;
+      rawName = cached.rawName;
+    } else {
+      const activeWorker = iosScanState.ocrWorker || worker;
+      if (activeWorker) {
+        const c3 = iosPrepNameCanvas(cardImg, 3, false);
+        const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000);
+        if (iosScanState.aborted) break;
+        const m3 = iosMatchCarName(t3, "", rk.max);
+        if (t3) rawName = t3;
+        if (m3.car || m3.ambiguous) bestMatch = m3;
+        if (!bestMatch.car || bestMatch.conf < 0.85) {
+          const w2 = iosScanState.ocrWorker || worker;
+          if (w2 && !iosScanState.aborted) {
+            const c5 = iosPrepNameCanvas(cardImg, 5, true);
+            const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000);
+            if (iosScanState.aborted) break;
+            const m5 = iosMatchCarName(t5, "", rk.max);
+            if ((m5.car && (!bestMatch.car || m5.conf > bestMatch.conf)) || (!bestMatch.car && m5.ambiguous && !bestMatch.ambiguous)) {
+              bestMatch = m5;
+              if (t5) rawName = t5;
+            } else if (!rawName && t5) {
+              rawName = t5;
+            }
           }
+        }
+        if (fp && nameCache && bestMatch.car && bestMatch.conf >= 0.88) {
+          nameCache.push({ fp, match: bestMatch, rawName });
+          if (nameCache.length > 96) nameCache.shift();
         }
       }
     }
@@ -5297,7 +5368,7 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
       video.pause();
     } catch {}
 
-    const maxW = 1024;
+    const maxW = 1568;
     const scale = video.videoWidth > maxW ? (maxW / video.videoWidth) : 1;
     const W = Math.round(video.videoWidth * scale);
     const H = Math.round(video.videoHeight * scale);
@@ -5309,7 +5380,7 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
     const diffCtx = diffCvs.getContext("2d", { willReadFrequently: true });
 
     const sampleTimes = iosBuildVideoSampleTimes(dur);
-    const step = Math.max(0.75, dur / 75);
+    const step = Math.max(0.45, dur / 180);
     let prevSmall = null;
     let validFrames = 0;
 
@@ -5451,6 +5522,7 @@ async function iosScanFiles(fileList) {
     const worker = await iosEnsureOcrWorker(m => setStatus(m, 8));
     const byCar = new Map();
     const unmatched = [];
+    const nameCache = [];
     for (const prev of iosScanState.items) {
       if (prev.car) byCar.set(prev.car.id, prev);
       else unmatched.push(prev);
@@ -5483,7 +5555,7 @@ async function iosScanFiles(fileList) {
               );
             },
             async (fr, tNow, dur, vfCnt) => {
-              await iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters);
+              await iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameCache);
               const frac = dur > 0 ? Math.min(1, tNow / dur) : 0;
               setStatus(
                 `正在识图 ${f.name}（${tNow.toFixed(1)}s / ${dur.toFixed(1)}s · 有效画面 ${vfCnt} · 已识别 ${byCar.size} 辆车）...`,
@@ -5572,8 +5644,10 @@ function iosBuildCandidateRawRecord(it, car) {
     stars: it.stars,
     key: Boolean(inherentKey || it.isKeyLocked),
   };
-  // 未拥有或低于满星时显式清除金车标记，使风险变更检测准确捕获「取消金车」；满星时保留原有金车状态
-  if (!it.owned || (it.stars != null && it.stars < ms)) {
+  if (it.isGold && it.owned && it.stars === ms) {
+    rawItem.gold = true;
+  } else if (!it.owned || (it.stars != null && it.stars < ms)) {
+    // 未拥有或低于满星时显式清除金车标记，使风险变更检测准确捕获「取消金车」；非金满星保留原有金车状态
     rawItem.gold = false;
   }
   if (it.owned && it.stars != null && it.stars < ms && it.bpReq != null && it.bpCur != null && it.bpReq >= it.bpCur) {
@@ -5749,6 +5823,8 @@ function renderIosScanResults() {
     else if (it.ambiguous) badge = `<span class="ios-badge ios-badge-warn">⚠️ 重名歧义（需选车）</span>`;
     else if (!it.car) badge = `<span class="ios-badge ios-badge-warn">❓ 未匹配车型</span>`;
     else if (it.stars == null || fc.stars === "unknown") badge = `<span class="ios-badge ios-badge-warn">⚠️ 星级未知（需确认）</span>`;
+    else if (it.isGold) badge = `<span class="ios-badge ios-badge-ok">👑 金车满改</span>`;
+    else if (it.isMaxBadge) badge = `<span class="ios-badge ios-badge-ok">⭐ 满星确认</span>`;
     else if (it.promoBlocked && fc.stars === "inferred") badge = `<span class="ios-badge ios-badge-promo">🏷️ 促销估算（建议核对）</span>`;
     else if (it.needsReview) badge = `<span class="ios-badge ios-badge-warn">⚠️ 待核对</span>`;
     else badge = `<span class="ios-badge ios-badge-ok">✅ 高置信度</span>`;
@@ -5866,7 +5942,13 @@ function renderIosScanResults() {
         if (car) {
           it.ms = getMaxStars(car);
           it.fieldConf.car = "high";
-          if (it.promoBlocked) {
+          if (it.isGold) {
+            it.stars = it.ms; it.starSource = "gold_badge_exact"; it.starNote = `👑 金车满改 ${it.ms}★`;
+            it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
+          } else if (it.isMaxBadge) {
+            it.stars = it.ms; it.starSource = "max_badge_exact"; it.starNote = `⭐ 满星 ${it.ms}★`;
+            it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
+          } else if (it.promoBlocked) {
             const inf = iosInferStarWhenPromo(car, it.owned, it.isKeyLocked, it.starMaxRank, it.bpReq);
             it.stars = inf.stars; it.starSource = inf.source; it.starNote = inf.note;
             it.fieldConf.stars = inf.conf || "unknown";
