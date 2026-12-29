@@ -3041,24 +3041,117 @@ document.getElementById("btnBackup").addEventListener("click", () => {
 });
 
 let lastImportUndo = null;
-let pendingImportState = null; // { kind: "backup"|"external", obj, backupCheck, plan }
+let pendingImportState = null; // { kind: "backup"|"external", obj, check, plan }
+let startupMigrationReport = null;
 
 function cloneOverrides(src) {
   return JSON.parse(JSON.stringify(src || {}));
+}
+
+function sanitizeStoredRecord(car, raw) {
+  const maxS = getMaxStars(car);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parseLooseBool = (v, fb) => {
+    const p = parseStrictBool(v, "b");
+    return p.present && !p.error ? p.value : fb;
+  };
+  let stNum = Number(raw.st ?? raw.stars ?? 0);
+  if (!Number.isFinite(stNum)) stNum = 0;
+  let st = Math.max(0, Math.min(maxS, Math.round(stNum)));
+  let gold = parseLooseBool(raw.gold, false);
+  let own = parseLooseBool(raw.own, st > 0);
+  if (gold) { own = true; st = maxS; }
+  if (own && st === 0) { own = false; gold = false; }
+  if (!own) gold = false;
+  const max = own ? (gold || st >= maxS) : (st >= maxS && st > 0);
+  const key = parseLooseBool(raw.key, Boolean(car.g.key));
+  const wish = parseLooseBool(raw.wish, false);
+  const nbpP = parseStrictInt(raw.nbp, "nbp", 0, 500);
+  const nstP = parseStrictInt(raw.nst, "nst", 1, maxS);
+  let nbp = null;
+  let nst = null;
+  if (own && !max && st > 0 && st < maxS) {
+    nbp = nbpP.present && !nbpP.error ? nbpP.value : null;
+    nst = nstP.present && !nstP.error ? nstP.value : (st + 1);
+  }
+  return {
+    own,
+    rec: Boolean(raw.rec ?? car.g.rec ?? false),
+    st,
+    max,
+    gold,
+    key,
+    kunv: Boolean(raw.kunv ?? car.g.kunv ?? false),
+    nbp,
+    nst,
+    wish,
+    note: raw.note !== undefined && raw.note !== null ? String(raw.note).slice(0, 120) : "",
+  };
+}
+
+function sanitizeOverridesMap(mapObj) {
+  const carById = new Map(RAW_DATA.cars.map(c => [c.id, c]));
+  const cleaned = {};
+  let fixedCount = 0;
+  let droppedCount = 0;
+  if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) {
+    return { cleaned: {}, fixedCount: 0, droppedCount: mapObj ? 1 : 0, changed: !!mapObj };
+  }
+  for (const [cid, rawRec] of Object.entries(mapObj)) {
+    const car = carById.get(cid);
+    if (!car) {
+      droppedCount++;
+      continue;
+    }
+    const san = sanitizeStoredRecord(car, rawRec);
+    if (!san) {
+      droppedCount++;
+      continue;
+    }
+    const exactSame =
+      typeof rawRec.own === "boolean" && rawRec.own === san.own &&
+      typeof rawRec.st === "number" && Number.isInteger(rawRec.st) && rawRec.st === san.st &&
+      typeof rawRec.max === "boolean" && rawRec.max === san.max &&
+      typeof rawRec.gold === "boolean" && rawRec.gold === san.gold &&
+      typeof rawRec.key === "boolean" && rawRec.key === san.key &&
+      (rawRec.nbp ?? null) === san.nbp &&
+      (rawRec.nst ?? null) === san.nst &&
+      typeof rawRec.wish === "boolean" && rawRec.wish === san.wish &&
+      String(rawRec.note ?? "") === san.note;
+    if (!exactSame) fixedCount++;
+    if (!garageRecordEqual(san, car.g)) {
+      cleaned[cid] = san;
+    } else if (exactSame) {
+      // 冗余但值相同，精简掉不计异常修复
+    }
+  }
+  return { cleaned, fixedCount, droppedCount, changed: fixedCount > 0 || droppedCount > 0 };
+}
+
+function migrateStoredOverrides() {
+  const res = sanitizeOverridesMap(overrides);
+  overrides = res.cleaned;
+  startupMigrationReport = res;
+  if (res.changed) {
+    saveOverrides();
+  }
+  return res;
 }
 
 function loadUndoState() {
   try {
     const raw = JSON.parse(localStorage.getItem(UNDO_STORAGE_KEY) || "null");
     if (raw && typeof raw === "object" && raw.prevOverrides && typeof raw.prevOverrides === "object") {
+      const san = sanitizeOverridesMap(raw.prevOverrides);
       lastImportUndo = {
         label: String(raw.label || "导入"),
         savedAt: String(raw.savedAt || ""),
-        prevOverrides: raw.prevOverrides,
+        prevOverrides: san.cleaned,
         prevOwned: Number(raw.prevOwned || 0),
         editedAfter: Number(raw.editedAfter || 0),
         editedIds: Array.isArray(raw.editedIds) ? raw.editedIds : [],
       };
+      if (san.changed) persistUndoState();
     }
   } catch {}
 }
@@ -3283,6 +3376,18 @@ function validateBackupObject(obj) {
   let ownedCount = 0;
 
   if (hasFull) {
+    const fullKeys = Object.keys(obj.fullGarage);
+    // v2 标准备份严格校验 car_count 与实际快照条目数一致
+    if (!isLegacyV1 && obj.car_count !== undefined) {
+      if (!Number.isInteger(obj.car_count) || obj.car_count !== fullKeys.length) {
+        return {
+          ok: false,
+          reason: `v2 备份损坏：声明车辆数 car_count(${obj.car_count}) 与快照实际条目数(${fullKeys.length}) 不一致，已拒绝恢复`,
+          errors: [`car_count=${obj.car_count}, 实际条目=${fullKeys.length}`],
+        };
+      }
+    }
+
     for (const [cid, rawRec] of Object.entries(obj.fullGarage)) {
       const c = carById.get(cid);
       if (!c) {
@@ -3299,12 +3404,28 @@ function validateBackupObject(obj) {
         if (res.record.own) ownedCount++;
       }
     }
+    const missingCars = RAW_DATA.cars.filter(c => !(c.id in normalizedFull));
+    const missingIds = missingCars.map(c => c.id);
     const minRequired = Math.floor(RAW_DATA.cars.length * 0.9);
     if (knownCount === 0) {
       return {
         ok: false,
         reason: `备份快照无效：未匹配到任何车库车辆（含 ${unknownIds.length} 个未知 ID），已拒绝覆盖当前车库`,
         errors: unknownIds.slice(0, 10).map(id => `未知车辆 ID: ${id}`),
+      };
+    }
+    if (!isLegacyV1 && unknownIds.length > 0) {
+      return {
+        ok: false,
+        reason: `v2 备份含 ${unknownIds.length} 个未知车辆 ID，疑似文件损坏或不兼容，已拒绝恢复`,
+        errors: unknownIds.slice(0, 10).map(id => `未知车辆 ID: ${id}`),
+      };
+    }
+    if (!isLegacyV1 && missingIds.length > 0) {
+      return {
+        ok: false,
+        reason: `v2 备份快照不完整：缺少 ${missingIds.length} 辆车记录（有效 ${knownCount}/${RAW_DATA.cars.length}），已拒绝恢复`,
+        errors: missingCars.slice(0, 10).map(c => `缺失车辆: ${c.en} (${c.id})`),
       };
     }
     if (knownCount < minRequired) {
@@ -3321,7 +3442,7 @@ function validateBackupObject(obj) {
         errors,
       };
     }
-    return { ok: true, mode: "full", isLegacyV1, knownCount, ownedCount, unknownIds, normalizedFull, errors: [] };
+    return { ok: true, mode: "full", isLegacyV1, knownCount, ownedCount, unknownIds, missingIds, normalizedFull, errors: [] };
   }
 
   // 仅含 overrides 的旧格式备份：也需校验每条键都合法
@@ -3358,13 +3479,21 @@ function restoreFromBackupObject(obj) {
   let ownedCount = 0;
 
   if (check.mode === "full") {
+    let preservedMissing = 0;
     for (const c of RAW_DATA.cars) {
-      const target = check.normalizedFull[c.id] || { ...c.g, own: false, st: 0, max: false, gold: false, nbp: null, nst: null, wish: false, note: "" };
+      let target;
+      if (c.id in check.normalizedFull) {
+        target = check.normalizedFull[c.id];
+      } else {
+        // 旧版备份缺少新车型时：明确保留当前未覆盖记录，绝不静默清空
+        target = getGarage(c);
+        preservedMissing++;
+      }
       if (target.own) ownedCount++;
       if (!garageRecordEqual(target, c.g)) nextOverrides[c.id] = target;
     }
     overrides = nextOverrides;
-    return { ok: true, mode: "restore", total: RAW_DATA.cars.length, owned: ownedCount, unknownCount: check.unknownIds.length };
+    return { ok: true, mode: "restore", total: RAW_DATA.cars.length, owned: ownedCount, unknownCount: check.unknownIds.length, preservedMissing };
   }
 
   for (const [cid, target] of Object.entries(check.normalizedOv)) {
@@ -3458,13 +3587,16 @@ function extractExternalCarList(obj) {
 function analyzeExternalImport(obj) {
   const idx = buildSearchIndexes();
   const list = extractExternalCarList(obj);
-  const ready = [];     // { car, record, label }
-  const conflicts = []; // { index, rawLabel, candidates, item }
-  const skipped = [];   // { index, rawLabel, reason }
+  const ready = [];      // { car, record, label, index }
+  const conflicts = [];  // { index, rawLabel, candidates, item, reason }
+  const duplicates = []; // { car, entries: [{ index, label, record }] }
+  const skipped = [];    // { index, rawLabel, reason }
 
   if (!list.length) {
-    return { listLen: 0, ready, conflicts, skipped: [{ index: 0, rawLabel: "根对象", reason: "未找到可导入的车辆列表或单车字段" }] };
+    return { listLen: 0, ready, conflicts, duplicates, skipped: [{ index: 0, rawLabel: "根对象", reason: "未找到可导入的车辆列表或单车字段" }] };
   }
+
+  const readyById = new Map(); // carId -> { readyItem, dupGroup }
 
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
@@ -3480,7 +3612,7 @@ function analyzeExternalImport(obj) {
     ].filter(v => v !== undefined && v !== null && String(v).trim() !== "").map(v => String(v).trim());
     const rawLabel = nameCandidates[0] || String(rawId || `第 ${i + 1} 项`);
 
-    // 解析用于联合消歧的辅助字段：maxRank / class / brand
+    // 解析用于联合消歧与一致性校验的辅助字段：maxRank / class / brand
     const rkRaw = firstPresent(item, ["max_rank", "maxRank", "rankMax", "rank"]);
     const rkP = parseStrictInt(rkRaw.val, rkRaw.key || "maxRank", 500, 10000);
     if (rkP.error) {
@@ -3542,27 +3674,79 @@ function analyzeExternalImport(obj) {
     }
 
     if (candidates.length > 1) {
-      // 名称重名且缺少足够消歧字段：先预检字段本身是否合法（如星级/布尔/图纸），不合法直接标跳过，合法则进冲突确认列表！
       const sampleRes = validateAndNormalizeCarRecord(candidates[0], item, getGarage(candidates[0]), { strict: true });
       const nonRangeErrs = sampleRes.ok ? [] : sampleRes.errors.filter(e => !e.includes("超出范围"));
       if (nonRangeErrs.length > 0) {
         skipped.push({ index: i + 1, rawLabel, reason: nonRangeErrs.join("；") });
       } else {
-        conflicts.push({ index: i + 1, rawLabel, candidates, item });
+        conflicts.push({ index: i + 1, rawLabel, candidates, item, reason: "存在多个重名候选车型" });
       }
       continue;
     }
 
     const car = candidates[0];
+    // 唯一匹配时也要校验辅助字段是否矛盾（如 Porsche Carrera GT + maxRank:4019）
+    const mismatchParts = [];
+    if (rk !== null && car.rank !== rk) mismatchParts.push(`满改分 ${rk} ≠ ${car.rank}`);
+    if (cls && car.cls !== cls) mismatchParts.push(`车阶 ${cls} ≠ ${car.cls}`);
+    if (brandRaw && car.brand && normKey(car.brand) !== brandRaw) mismatchParts.push(`品牌 "${item.brand}" ≠ "${car.brand}"`);
+
+    if (mismatchParts.length > 0) {
+      const altCands = [car];
+      if (rk !== null) {
+        for (const rc of (idx.byRank.get(rk) || [])) {
+          if (!altCands.includes(rc)) altCands.push(rc);
+        }
+      }
+      const vCheck = validateAndNormalizeCarRecord(car, item, getGarage(car), { strict: true });
+      const nonRangeErrs = vCheck.ok ? [] : vCheck.errors.filter(e => !e.includes("超出范围"));
+      if (nonRangeErrs.length > 0) {
+        skipped.push({ index: i + 1, rawLabel, reason: `辅助字段矛盾(${mismatchParts.join("，")})且数值无效：${nonRangeErrs.join("；")}` });
+      } else {
+        conflicts.push({
+          index: i + 1,
+          rawLabel,
+          candidates: altCands,
+          item,
+          reason: `辅助字段矛盾（${mismatchParts.join("，")}），请人工确认目标车型`,
+        });
+      }
+      continue;
+    }
+
     const vRes = validateAndNormalizeCarRecord(car, item, getGarage(car), { strict: true });
     if (!vRes.ok) {
       skipped.push({ index: i + 1, rawLabel: `${rawLabel} → ${car.en}`, reason: vRes.errors.join("；") });
       continue;
     }
-    ready.push({ car, record: vRes.record, label: rawLabel });
+
+    // 同一导入文件内重复车辆 ID 检测：完全一致则去重不重复计数；内容不同则移入重复冲突确认列表，绝不静默覆盖！
+    const prevSlot = readyById.get(car.id);
+    if (!prevSlot) {
+      const entry = { car, record: vRes.record, label: rawLabel, index: i + 1 };
+      ready.push(entry);
+      readyById.set(car.id, { readyItem: entry, dupGroup: null });
+    } else if (prevSlot.dupGroup) {
+      prevSlot.dupGroup.entries.push({ index: i + 1, label: rawLabel, record: vRes.record });
+    } else if (garageRecordEqual(prevSlot.readyItem.record, vRes.record)) {
+      skipped.push({ index: i + 1, rawLabel: `${rawLabel} → ${car.en}`, reason: `与第 ${prevSlot.readyItem.index} 项完全重复，已自动去重` });
+    } else {
+      const rmIdx = ready.indexOf(prevSlot.readyItem);
+      if (rmIdx >= 0) ready.splice(rmIdx, 1);
+      const grp = {
+        car,
+        entries: [
+          { index: prevSlot.readyItem.index, label: prevSlot.readyItem.label, record: prevSlot.readyItem.record },
+          { index: i + 1, label: rawLabel, record: vRes.record },
+        ],
+      };
+      duplicates.push(grp);
+      prevSlot.readyItem = null;
+      prevSlot.dupGroup = grp;
+    }
   }
 
-  return { listLen: list.length, ready, conflicts, skipped };
+  return { listLen: list.length, ready, conflicts, duplicates, skipped };
 }
 
 function smartImportExternalJson(obj) {
@@ -3609,11 +3793,14 @@ function openBackupImportModal(obj, check) {
   const expTime = obj.exported_at ? new Date(obj.exported_at).toLocaleString() : "未知时间";
   const verTag = check.isLegacyV1 ? "旧版兼容格式(v1)" : `标准快照(v${obj.schema_version})`;
   const unkNote = check.unknownIds.length ? `<div style="color:#fbbf24;margin-top:4px;font-size:12px;">提示：忽略了 ${check.unknownIds.length} 个旧/未知 ID。</div>` : "";
+  const missNote = (check.missingIds && check.missingIds.length)
+    ? `<div style="color:#38bdf8;margin-top:4px;font-size:12px;">提示：旧版备份缺少 <b>${check.missingIds.length}</b> 辆新车型，恢复时将<b>保留你当前对这些车的原有记录</b>，不会清空。</div>`
+    : "";
   document.getElementById("imBody").innerHTML = `
     <div style="margin-bottom:8px;">
       格式：<b>${verTag}</b> · 导出时间：<b>${esc(expTime)}</b><br/>
       校验通过：有效车辆 <b>${check.knownCount}</b> / ${RAW_DATA.cars.length} 辆 · 备份已拥有 <b>${check.ownedCount}</b> 辆（当前页面 <b>${curOwned}</b> 辆）。
-      ${unkNote}
+      ${unkNote}${missNote}
     </div>
     <ul style="margin:6px 0 0 18px;padding:0;">
       <li style="margin-bottom:6px;"><b>🔄 覆盖恢复备份</b>：按备份里的完整快照（含空车库备份）<b>完全还原旧状态</b>；已持久化保留撤销快照，刷新页面后也能在顶部撤销。</li>
@@ -3628,18 +3815,37 @@ function openExternalImportModal(plan) {
   document.getElementById("imTitle").textContent = "📂 导入预览与校验报告";
   document.getElementById("imRestore").style.display = "none";
   document.getElementById("imMerge").style.display = "none";
-  const canConfirm = plan.ready.length > 0 || plan.conflicts.length > 0;
+  const dups = plan.duplicates || [];
+  const canConfirm = plan.ready.length > 0 || plan.conflicts.length > 0 || dups.length > 0;
   document.getElementById("imConfirmExternal").style.display = canConfirm ? "inline-flex" : "none";
 
   const conflictHtml = plan.conflicts.length
     ? `<div style="margin-top:10px;">
-        <div style="font-weight:700;color:#fbbf24;margin-bottom:6px;">⚠️ 发现 ${plan.conflicts.length} 条重名/歧义条目，请手动确认（默认跳过，不静默猜测）：</div>
+        <div style="font-weight:700;color:#fbbf24;margin-bottom:6px;">⚠️ 发现 ${plan.conflicts.length} 条重名或属性矛盾条目，请手动确认（默认跳过，不静默猜测）：</div>
         ${plan.conflicts.map((cf, i) => `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--bg-elev);">
-            <div style="font-size:12px;"><b>${esc(cf.rawLabel)}</b> <span style="color:var(--text-muted)">(第${cf.index}项)</span></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--bg-elev);flex-wrap:wrap;">
+            <div style="font-size:12px;">
+              <b>${esc(cf.rawLabel)}</b> <span style="color:var(--text-muted)">(第${cf.index}项)</span>
+              ${cf.reason ? `<div style="font-size:11px;color:#fbbf24;margin-top:2px;">${esc(cf.reason)}</div>` : ""}
+            </div>
             <select class="select" data-conflict-idx="${i}">
               <option value="">— 跳过此条（不导入）—</option>
               ${cf.candidates.map(c => `<option value="${c.id}">[${c.cls}] ${esc(c.en)} (${c.rank} · ${esc(c.zh || c.brand)})</option>`).join("")}
+            </select>
+          </div>
+        `).join("")}
+      </div>`
+    : "";
+
+  const dupHtml = dups.length
+    ? `<div style="margin-top:10px;">
+        <div style="font-weight:700;color:#fbbf24;margin-bottom:6px;">🔁 发现 ${dups.length} 辆车在文件内重复出现且数值不同，请选择要保留哪一条（默认跳过）：</div>
+        ${dups.map((dp, i) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--bg-elev);flex-wrap:wrap;">
+            <div style="font-size:12px;"><b>[${dp.car.cls}] ${esc(dp.car.en)}</b> <span style="color:var(--text-muted)">(重复 ${dp.entries.length} 次)</span></div>
+            <select class="select" data-dup-idx="${i}">
+              <option value="">— 跳过此车（不导入）—</option>
+              ${dp.entries.map((en, j) => `<option value="${j}">保留第 ${en.index} 项：${en.record.own ? `${en.record.st}★${en.record.gold?'(金)':(en.record.max?'(满)':'')}` : `未拥有(${en.record.st}★)`}</option>`).join("")}
             </select>
           </div>
         `).join("")}
@@ -3657,8 +3863,9 @@ function openExternalImportModal(plan) {
     : "";
 
   document.getElementById("imBody").innerHTML = `
-    <div>共读取 <b>${plan.listLen}</b> 条：可直接导入 <b style="color:#4ade80">${plan.ready.length}</b> 辆 · 名称冲突需确认 <b style="color:#fbbf24">${plan.conflicts.length}</b> 条 · 校验失败/跳过 <b style="color:#f87171">${plan.skipped.length}</b> 条。</div>
+    <div>共读取 <b>${plan.listLen}</b> 条：可直接导入 <b style="color:#4ade80">${plan.ready.length}</b> 辆 · 冲突/矛盾需确认 <b style="color:#fbbf24">${plan.conflicts.length + dups.length}</b> 项 · 校验失败/跳过 <b style="color:#f87171">${plan.skipped.length}</b> 条。</div>
     ${conflictHtml}
+    ${dupHtml}
     ${skippedHtml}
   `;
   document.getElementById("importModal").classList.add("open");
@@ -3697,7 +3904,8 @@ document.getElementById("imRestore").addEventListener("click", () => {
     setUndoState(prev, prevOwned, "恢复");
     saveOverrides();
     render();
-    notifySaveResult(`✅ 已按备份完整恢复车库（当前已拥有 ${res.owned} / ${res.total} 辆），可随时点顶部「↩️ 撤销恢复」`);
+    const missTip = res.preservedMissing > 0 ? `（旧版缺失的 ${res.preservedMissing} 辆新车型已保留原记录）` : "";
+    notifySaveResult(`✅ 已按备份完整恢复车库（当前已拥有 ${res.owned} / ${res.total} 辆）${missTip}，可随时点顶部「↩️ 撤销恢复」`);
   } else {
     showToast(`恢复失败：${res.reason || "备份文件校验未通过"}`, 3800);
   }
@@ -3737,6 +3945,15 @@ document.getElementById("imConfirmExternal").addEventListener("click", () => {
     if (vRes.ok) extraReady.push({ car, record: vRes.record });
     else extraFailed.push(`${car.en}: ${vRes.errors.join("；")}`);
   });
+  const dups = plan.duplicates || [];
+  document.querySelectorAll("#imBody [data-dup-idx]").forEach(sel => {
+    const idx = Number(sel.dataset.dupIdx);
+    const choice = sel.value;
+    if (choice === "") return;
+    const dp = dups[idx];
+    const chosen = dp && dp.entries[Number(choice)];
+    if (dp && chosen) extraReady.push({ car: dp.car, record: chosen.record });
+  });
   closeImportModal();
   const allToApply = [...plan.ready, ...extraReady];
   if (!allToApply.length) {
@@ -3767,7 +3984,7 @@ document.getElementById("fileImport").addEventListener("change", e => {
         return;
       }
       const plan = analyzeExternalImport(obj);
-      if (plan.conflicts.length > 0 || plan.skipped.length > 0 || plan.ready.length === 0) {
+      if (plan.conflicts.length > 0 || (plan.duplicates && plan.duplicates.length > 0) || plan.skipped.length > 0 || plan.ready.length === 0) {
         openExternalImportModal(plan);
         return;
       }
@@ -3789,10 +4006,14 @@ document.getElementById("fileImport").addEventListener("change", e => {
 // Init
 loadPreferences();
 applyTheme(state.theme);
+const _mig = migrateStoredOverrides();
 loadUndoState();
 document.getElementById("metaSub").textContent =
   `全车库 ${RAW_DATA.cars.length} 辆 · 9 大多人段位 + 6 大等级 · 榜单采集 ${RAW_DATA.updated_tiers || "-"}`;
 render();
+if (_mig.changed) {
+  showToast(`🔧 已自动校准本地旧缓存中的 ${_mig.fixedCount + _mig.droppedCount} 条异常/过期记录`, 3600);
+}
 </script>
 </body>
 </html>
