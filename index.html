@@ -4101,15 +4101,61 @@ document.getElementById("fileImport").addEventListener("change", e => {
 
 // ---------------- iOS SCREENSHOT & SCREEN-RECORDING SCANNER ----------------
 const iosScanState = {
-  items: [], // { uid, id, car, rawName, matchConf, owned, isKeyLocked, promoBlocked, stars, ms, starSource, starNote, curRank, starMaxRank, bpCur, bpReq, checked, needsReview, thumb }
+  items: [], // { uid, id, car, candidates, ambiguous, rawName, matchConf, owned, isKeyLocked, promoBlocked, stars, ms, starSource, starNote, fieldConf, curRank, starMaxRank, bpCur, bpReq, checked, needsReview, thumb }
   filter: "all",
   running: false,
   aborted: false,
+  abortListeners: new Set(),
   ocrWorker: null,
   ocrOffline: false,
   digitTmplsNorm: null,
   carMatchIndex: null,
+  lastRunStats: null,
 };
+
+function iosTriggerAbort() {
+  iosScanState.aborted = true;
+  for (const fn of Array.from(iosScanState.abortListeners)) {
+    try { fn(); } catch {}
+  }
+  iosScanState.abortListeners.clear();
+}
+
+function iosTerminateOcrWorker() {
+  const w = iosScanState.ocrWorker;
+  iosScanState.ocrWorker = null;
+  if (w && typeof w.terminate === "function") {
+    try { w.terminate(); } catch {}
+  }
+}
+
+function iosRaceTimeoutOrAbort(promise, ms, errMsg) {
+  if (iosScanState.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      iosScanState.abortListeners.delete(onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(errMsg || "timeout"));
+    }, ms);
+    iosScanState.abortListeners.add(onAbort);
+    Promise.resolve(promise).then(
+      v => { if (!settled) { settled = true; cleanup(); resolve(v); } },
+      e => { if (!settled) { settled = true; cleanup(); reject(e); } }
+    );
+  });
+}
 
 function iosNormKey(s) {
   return String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -4159,7 +4205,63 @@ function iosFindDarkRuns(profile, thresh, minLen) {
   return runs;
 }
 
+function iosLooksLikeGarageCard(cardImg) {
+  const { data, width: w, height: h } = cardImg;
+  if (w < 120 || h < 55) return false;
+  // 1) 整卡亮度方差校验：过滤纯白/纯灰/纯黑/渐变色块等非车库画面
+  let sum = 0, sumSq = 0, cnt = 0;
+  for (let y = 4; y < h - 4; y += 3) {
+    for (let x = 4; x < w - 4; x += 3) {
+      const o = (y * w + x) * 4;
+      const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      sum += lum; sumSq += lum * lum; cnt++;
+    }
+  }
+  if (cnt < 30) return false;
+  const mean = sum / cnt;
+  const std = Math.sqrt(Math.max(0, sumSq / cnt - mean * mean));
+  if (mean < 22 || std < 18) return false;
+
+  // 2) 右侧蓝图卡特征校验：白/浅灰车名条 (y=0.63..0.72) 必须明显亮于下方黑缝 (y=0.74..0.80) 或内部具备明显边缘纹理
+  const nx0 = Math.floor(w * 0.70), nx1 = Math.floor(w * 0.94);
+  const ny0 = Math.floor(h * 0.63), ny1 = Math.floor(h * 0.72);
+  const gy0 = Math.floor(h * 0.74), gy1 = Math.floor(h * 0.80);
+  let nameSum = 0, nameCnt = 0, gapSum = 0, gapCnt = 0;
+  for (let y = ny0; y < ny1; y++) {
+    for (let x = nx0; x < nx1; x += 2) {
+      const o = (y * w + x) * 4;
+      nameSum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      nameCnt++;
+    }
+  }
+  for (let y = gy0; y < gy1; y++) {
+    for (let x = nx0; x < nx1; x += 2) {
+      const o = (y * w + x) * 4;
+      gapSum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+      gapCnt++;
+    }
+  }
+  const nameMean = nameSum / Math.max(1, nameCnt);
+  const gapMean = gapSum / Math.max(1, gapCnt);
+  const hasBlueprintStrip = (nameMean - gapMean) >= 18 && nameMean >= 75;
+
+  // 3) 边缘梯度密度校验（真实游戏车卡包含文字/车辆轮廓/分数框，梯度比例远高于纯色/模糊图）
+  let edgeHits = 0, edgeTot = 0;
+  for (let y = 4; y < h - 4; y += 3) {
+    for (let x = 4; x < w - 6; x += 3) {
+      const o1 = (y * w + x) * 4;
+      const o2 = (y * w + x + 2) * 4;
+      const d = Math.abs(data[o1] - data[o2]) + Math.abs(data[o1 + 1] - data[o2 + 1]) + Math.abs(data[o1 + 2] - data[o2 + 2]);
+      if (d > 48) edgeHits++;
+      edgeTot++;
+    }
+  }
+  const edgeRatio = edgeHits / Math.max(1, edgeTot);
+  return hasBlueprintStrip && edgeRatio >= 0.06;
+}
+
 function iosDetectCardBoxes(rgba, W, H) {
+  if (!rgba || W < 320 || H < 180 || W < H * 1.15) return [];
   const yStart = Math.floor(H * 0.22);
   const yEnd = Math.floor(H * 0.99);
   const xStart = Math.floor(W * 0.04);
@@ -4175,7 +4277,12 @@ function iosDetectCardBoxes(rgba, W, H) {
     }
     rowProf[y - yStart] = sum / (xSpan * 3);
   }
-  const threshY = Math.min(46.0, iosPercentile(rowProf, 18) + 8.0);
+  // 必须存在真实的深色行间隙（非纯白/纯灰/纯黑平图）
+  const p18 = iosPercentile(rowProf, 18);
+  const p82 = iosPercentile(rowProf, 82);
+  if (p18 > 65.0 || (p82 - p18) < 16.0) return [];
+
+  const threshY = Math.min(46.0, p18 + 8.0);
   const rawRuns = iosFindDarkRuns(rowProf, threshY, Math.max(4, Math.floor(H * 0.012)));
   const hRuns = rawRuns.map(([s, e]) => [s + yStart, e + yStart]);
 
@@ -4186,14 +4293,20 @@ function iosDetectCardBoxes(rgba, W, H) {
       const b1 = hRuns[i][1] + 1;
       const b2 = pts[i + 1][0] - 1;
       const bh = b2 - b1;
-      if (bh >= Math.floor(H * 0.22) && bh <= Math.floor(H * 0.40)) bands.push([b1, b2]);
+      if (bh >= Math.floor(H * 0.22) && bh <= Math.floor(H * 0.40)) {
+        // 确认该行亮带明显亮于行间隙
+        let bandSum = 0, bandCnt = 0;
+        for (let yy = b1; yy < b2; yy++) {
+          const ri = yy - yStart;
+          if (ri >= 0 && ri < rowProf.length) { bandSum += rowProf[ri]; bandCnt++; }
+        }
+        if (bandCnt > 0 && (bandSum / bandCnt) - p18 >= 15.0) bands.push([b1, b2]);
+      }
     }
   }
-  if (bands.length < 2) {
-    bands = [[Math.floor(H * 0.300), Math.floor(H * 0.608)], [Math.floor(H * 0.635), Math.floor(H * 0.945)]];
-  } else {
-    bands = bands.slice(0, 2);
-  }
+  // 绝不硬套固定比例裁切非车库画面
+  if (bands.length < 2) return [];
+  bands = bands.slice(0, 2);
 
   const cardH = Math.round(((bands[0][1] - bands[0][0]) + (bands[1][1] - bands[1][0])) / 2);
   const estCardW = cardH * 2.005;
@@ -4234,6 +4347,8 @@ function iosDetectCardBoxes(rgba, W, H) {
       if (sc > bestScore) { bestScore = sc; bestPhase = ph; bestPeriod = per; }
     }
   }
+  // 必须检测到真实的列间暗槽（纯色或无卡槽画面 bestScore≈0，直接拒绝）
+  if (bestScore < 10.0) return [];
 
   const gutters = [];
   for (let x = bestPhase; x < W + bestPeriod; x += bestPeriod) gutters.push(x);
@@ -4245,15 +4360,8 @@ function iosDetectCardBoxes(rgba, W, H) {
       const cx2 = Math.round(gutters[i + 1] - halfG);
       const cw = cx2 - cx1;
       if (cx1 >= 2 && cx2 <= W - 2 && cw >= Math.floor(estCardW * 0.88)) {
-        let sum = 0, pxCnt = 0;
-        for (let y = b1; y < b2; y += 3) {
-          for (let x = cx1; x < cx2; x += 3) {
-            const o = (y * W + x) * 4;
-            sum += rgba[o] + rgba[o + 1] + rgba[o + 2];
-            pxCnt++;
-          }
-        }
-        if (pxCnt > 0 && sum / (pxCnt * 3) > 22.0) boxes.push([cx1, b1, cx2, b2]);
+        const cardImg = iosCropRGBA(rgba, W, H, cx1, b1, cx2, b2);
+        if (iosLooksLikeGarageCard(cardImg)) boxes.push([cx1, b1, cx2, b2]);
       }
     }
   }
@@ -4302,7 +4410,8 @@ function iosAnalyzeCardVisuals(cardImg) {
   for (let y = ry0; y < ry1; y++) {
     for (let x = rx0; x < rx1; x++) {
       const o = (y * w + x) * 4;
-      if (data[o] > 195 && data[o + 1] > 195 && data[o + 2] > 195) whCnt++;
+      // 使用 >175 兼容 iPhone 录屏 H.264/HEVC yuv420p 压缩后白字/白框轻微降亮（未拥有暗框仍为 0.000）
+      if (data[o] > 175 && data[o + 1] > 175 && data[o + 2] > 175) whCnt++;
       whTot++;
     }
   }
@@ -4320,7 +4429,7 @@ function iosAnalyzeCardVisuals(cardImg) {
     }
   }
   const blueRatio = blCnt / Math.max(1, blTot);
-  const owned = whiteRatio >= 0.25 || (blueRatio >= 0.22 && whiteRatio >= 0.12);
+  const owned = whiteRatio >= 0.22 || (blueRatio >= 0.20 && whiteRatio >= 0.09);
 
   // 2) Key icon ratio (unowned key-locked cars: ~0.095-0.105 vs non-key: ~0.000)
   const kx0 = Math.floor(w * 0.40), kx1 = Math.floor(w * 0.58);
@@ -4623,16 +4732,20 @@ function iosBuildCarMatchIndex() {
 function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
   const q = iosNormKey(ocrText);
   const qf = iosOcrFuzzyKey(ocrText);
-  if (q.length < 2) return { car: null, conf: 0 };
+  if (q.length < 2) return { car: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "识别文本过短" };
   const idx = iosBuildCarMatchIndex();
-  let bestCar = null, bestSc = -1;
+  const scored = [];
   for (const entry of idx) {
     let sBest = 0;
+    let isExactKey = false;
     for (const k of entry.keys) {
       let s;
-      if (q === k) s = 1.0;
-      else if ((q.length >= 3 && k.includes(q)) || (k.length >= 4 && q.includes(k))) {
-        s = 0.89 + 0.09 * (Math.min(q.length, k.length) / Math.max(q.length, k.length));
+      if (q === k) { s = 1.0; isExactKey = true; }
+      else if (q.length >= 3 && k.includes(q)) {
+        // 按覆盖比例打分，避免短词（如 911）虚高到 92%+
+        s = 0.62 + 0.30 * (q.length / k.length);
+      } else if (k.length >= 4 && q.includes(k)) {
+        s = 0.72 + 0.22 * (k.length / q.length);
       } else {
         s = iosSeqSim(q, k);
       }
@@ -4640,9 +4753,11 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
     }
     for (const fk of entry.fkeys) {
       let s;
-      if (qf === fk) s = 0.98;
-      else if ((qf.length >= 3 && fk.includes(qf)) || (fk.length >= 4 && qf.includes(fk))) {
-        s = 0.87 + 0.09 * (Math.min(qf.length, fk.length) / Math.max(qf.length, fk.length));
+      if (qf === fk) { s = 0.98; isExactKey = true; }
+      else if (qf.length >= 3 && fk.includes(qf)) {
+        s = (0.60 + 0.30 * (qf.length / fk.length));
+      } else if (fk.length >= 4 && qf.includes(fk)) {
+        s = (0.70 + 0.22 * (fk.length / qf.length));
       } else {
         s = iosSeqSim(qf, fk) * 0.98;
       }
@@ -4650,47 +4765,89 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank) {
     }
     let sc = sBest;
     if (ocrCls && ["D", "C", "B", "A", "S", "R"].includes(ocrCls)) {
-      sc += entry.car.cls === ocrCls ? 0.05 : -0.08;
+      sc += entry.car.cls === ocrCls ? 0.05 : -0.10;
     }
     if (starMaxRank && entry.car.rank > 0) {
-      if (starMaxRank > entry.car.rank + 35) sc -= 0.30;
-      else if (starMaxRank < entry.car.rank * 0.50) sc -= 0.25;
+      if (starMaxRank > entry.car.rank + 35) sc -= 0.35;
+      else if (starMaxRank < entry.car.rank * 0.50) sc -= 0.28;
       else if (Math.abs(starMaxRank - entry.car.rank) <= 8) sc += 0.05;
     }
-    if (sc > bestSc) { bestSc = sc; bestCar = entry.car; }
+    if (sc >= 0.55) {
+      scored.push({ car: entry.car, score: Math.min(1, sc), isExactKey });
+    }
   }
-  if (bestSc < 0.60) return { car: null, conf: Math.max(0, Math.round(bestSc * 1000) / 1000) };
-  return { car: bestCar, conf: Math.min(1, Math.round(bestSc * 1000) / 1000) };
+  scored.sort((a, b) => (b.score - a.score) || (b.car.rank - a.car.rank));
+  if (!scored.length || scored[0].score < 0.60) {
+    return { car: null, conf: scored.length ? Math.round(scored[0].score * 1000) / 1000 : 0, ambiguous: false, gap: 0, candidates: scored.slice(0, 6), reason: "未达到匹配阈值" };
+  }
+  const top1 = scored[0];
+  const top2 = scored[1] || null;
+  const gap = top2 ? (top1.score - top2.score) : 1.0;
+  const closeCands = scored.filter(x => x.score >= top1.score - 0.08).slice(0, 8);
+  const shortAmbig = q.length <= 3 && (!top1.isExactKey || gap < 0.12);
+  const ambiguous = (closeCands.length >= 2 && gap < 0.08) || shortAmbig;
+
+  if (ambiguous) {
+    const capped = Math.round(Math.min(0.59, Math.max(0.30, top1.score - 0.35)) * 1000) / 1000;
+    return {
+      car: null,
+      suggestedCar: top1.car,
+      conf: capped,
+      ambiguous: true,
+      gap: Math.round(gap * 1000) / 1000,
+      candidates: scored.slice(0, 8),
+      reason: `候选存在歧义（${closeCands.map(x => x.car.en).slice(0, 3).join(" / ")}，分差 ${gap.toFixed(2)}），需人工确认`,
+    };
+  }
+  return {
+    car: top1.car,
+    suggestedCar: top1.car,
+    conf: Math.min(1, Math.round(top1.score * 1000) / 1000),
+    ambiguous: false,
+    gap: Math.round(gap * 1000) / 1000,
+    candidates: scored.slice(0, 6),
+    reason: "",
+  };
 }
 
-function iosInferStarWhenPromo(car, owned, starMaxRank, bpReq) {
-  if (!owned) return { stars: 0, source: "unowned", note: "未拥有" };
+function iosInferStarWhenPromo(car, owned, isKeyLocked, starMaxRank, bpReq) {
+  // 兼容旧 4 参数调用 iosInferStarWhenPromo(car, owned, starMaxRank, bpReq)
+  if (typeof isKeyLocked === "number" || (isKeyLocked === null && bpReq === undefined && starMaxRank !== undefined)) {
+    bpReq = starMaxRank;
+    starMaxRank = isKeyLocked;
+    isKeyLocked = false;
+  }
+  // 非钥匙未拥有车才是明确 0★；缺钥匙车可能已积攒 1★~6★，绝不能一律按 0★ 处理
+  if (!owned && !isKeyLocked) {
+    return { stars: 0, source: "unowned", conf: "high", note: "未拥有（非钥匙车）" };
+  }
   const ms = getMaxStars(car);
   const maxRank = car.rank || 0;
   const spAll = RAW_DATA.star_specs || {};
   const spCar = (spAll.cars && spAll.cars[car.id]) || {};
 
   if (starMaxRank && maxRank > 0 && Math.abs(starMaxRank - maxRank) <= 10) {
-    return { stars: ms, source: "max_rank_exact", note: `性能上限 ${starMaxRank} 等于满改分 ${maxRank} → 满星 ${ms}★` };
+    return { stars: ms, source: "max_rank_exact", conf: "high", note: `性能上限 ${starMaxRank} 等于满改分 ${maxRank} → 满星 ${ms}★` };
   }
   if (spCar.r && starMaxRank) {
     for (const [stS, rk] of Object.entries(spCar.r)) {
       if (Math.abs(Number(rk) - starMaxRank) <= 8) {
         const st = Number(stS);
-        return { stars: st, source: "cn_spec_exact", note: `命中精准星级性能分表 (${starMaxRank}) → ${st}★` };
+        return { stars: st, source: "star_rank_exact", conf: "high", note: `命中精准星级性能分表 (${starMaxRank}) → ${st}★` };
       }
     }
   }
-  const exactBpHits = [];
+  const bpHints = [];
   if (spCar.b && bpReq) {
     for (const [stS, b] of Object.entries(spCar.b)) {
-      if (Number(b) === bpReq) exactBpHits.push(Number(stS));
+      if (Number(b) === bpReq) bpHints.push(Number(stS));
     }
   }
   const curve = (spAll.curves && (spAll.curves[String(ms)] || spAll.curves[ms]))
     || Array.from({ length: ms }, (_, i) => 0.78 + (0.22 * i) / Math.max(1, ms - 1));
   const bpTyp = (spAll.bp_typ && (spAll.bp_typ[String(ms)] || spAll.bp_typ[ms])) || {};
 
+  // 仅靠比例曲线与部分国服图纸分母属于「参考估算」，绝不标为精确识别，必须人工核对后勾选
   if (starMaxRank && maxRank > 0) {
     const ratio = starMaxRank / maxRank;
     const candStars = bpReq != null
@@ -4699,26 +4856,133 @@ function iosInferStarWhenPromo(car, owned, starMaxRank, bpReq) {
     let bestSt = candStars[0], bestLoss = 999;
     for (const st of candStars) {
       let loss = Math.abs(ratio - (curve[st - 1] || 0.85));
-      if (exactBpHits.includes(st)) loss -= 0.045;
+      if (bpHints.includes(st)) loss -= 0.045;
       else if (bpReq != null) {
         const rng = bpTyp[String(st)] || bpTyp[st];
         if (rng && (bpReq < rng[0] - 4 || bpReq > rng[1] + 4)) loss += 0.035;
       }
       if (loss < bestLoss) { bestLoss = loss; bestSt = st; }
     }
-    if (exactBpHits.includes(bestSt)) {
-      return { stars: bestSt, source: "cn_spec_exact", note: `性能比 ${ratio.toFixed(3)} + 精确国服图纸分母 ${bpReq} → ${bestSt}★` };
-    }
+    const keyTag = (!owned && isKeyLocked) ? "缺钥匙车·" : "";
+    const bpTag = bpHints.includes(bestSt) ? ` + 图纸分母/${bpReq}参考吻合` : (bpReq ? ` + 图纸/${bpReq}` : "");
     return {
       stars: bestSt,
-      source: "rank_bp_inferred",
-      note: `促销遮挡反推：${starMaxRank}/${maxRank} (${ratio.toFixed(3)})${bpReq ? ` + 图纸/${bpReq}` : ""} → 推定 ${bestSt}★`,
+      source: "rank_bp_estimated",
+      conf: "inferred",
+      note: `${keyTag}促销遮挡估算（非精确值，请核对）：${starMaxRank}/${maxRank} (${ratio.toFixed(3)})${bpTag} → 推定 ${bestSt}★`,
     };
   }
-  if (exactBpHits.length === 1) {
-    return { stars: exactBpHits[0], source: "cn_spec_exact", note: `精确国服图纸分母 ${bpReq} → ${exactBpHits[0]}★` };
+  // 缺少性能分时证据不足：保留 stars: null，绝不盲猜 1★ 写入车库
+  return {
+    stars: null,
+    source: "needs_confirm",
+    conf: "unknown",
+    note: (!owned && isKeyLocked)
+      ? "缺钥匙车且星级未知（证据不足），请手动点选当前星级"
+      : "未读到有效星级与性能分（证据不足），请手动点选星级",
+  };
+}
+
+function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
+  const bestCar = carMatch.car || null;
+  const bestConf = carMatch.conf || 0;
+  const ambiguous = Boolean(carMatch.ambiguous);
+  const candidates = carMatch.candidates || [];
+
+  // 分别评估车型、拥有状态、星级、图纸四项可信度
+  const ownHigh = vis.owned
+    ? (vis.whiteRatio >= 0.22 || (vis.blueRatio >= 0.20 && vis.whiteRatio >= 0.09))
+    : (vis.isKeyLocked ? vis.keyRatio >= 0.055 : (vis.whiteRatio < 0.06));
+  const fieldConf = {
+    car: bestCar ? (bestConf >= 0.85 && !ambiguous ? "high" : "medium") : (ambiguous ? "ambiguous" : "none"),
+    ownership: ownHigh ? "high" : "low",
+    stars: "unknown",
+    bp: (bp && bp.req != null && bp.cur != null && bp.cur <= bp.req) ? "high" : "none",
+  };
+
+  let stars = null;
+  let starSource = "needs_confirm";
+  let starNote = "星级未知，请手动确认";
+  const ms = bestCar ? getMaxStars(bestCar) : 6;
+
+  if (bestCar) {
+    if (vis.promoBlocked) {
+      const inf = iosInferStarWhenPromo(bestCar, vis.owned, vis.isKeyLocked, rk.max, bp.req);
+      stars = inf.stars;
+      starSource = inf.source;
+      starNote = inf.note;
+      fieldConf.stars = inf.conf || "unknown";
+    } else if (vis.owned && vis.visStars === 0) {
+      // 已拥有但未检测到黄星：尝试用性能分/图纸反推，若无证据则保持 unknown (stars=null)
+      const inf = iosInferStarWhenPromo(bestCar, true, false, rk.max, bp.req);
+      stars = inf.stars;
+      starSource = inf.source;
+      starNote = inf.source === "needs_confirm" ? "已拥有但未检测到黄星且缺少性能分，请手动点选星级" : inf.note;
+      fieldConf.stars = inf.conf || "unknown";
+    } else {
+      stars = Math.max(0, Math.min(ms, vis.visStars));
+      starSource = "visual_stars";
+      starNote = `直接读取黄星 ${stars}★`;
+      fieldConf.stars = "high";
+    }
+  } else {
+    if (vis.promoBlocked) {
+      stars = null;
+      starSource = "needs_confirm";
+      starNote = ambiguous
+        ? (carMatch.reason || "车型存在歧义且星级被促销遮挡，请选车并确认星级")
+        : "促销遮挡：选定车型后将估算星级，仍需人工确认";
+      fieldConf.stars = "unknown";
+    } else if (vis.owned && vis.visStars === 0) {
+      stars = null;
+      starSource = "needs_confirm";
+      starNote = "已拥有但未检测到黄星，请选定车型并手动点选星级";
+      fieldConf.stars = "unknown";
+    } else {
+      stars = vis.visStars;
+      starSource = "visual_stars";
+      starNote = ambiguous ? (carMatch.reason || `车型存在歧义 · 黄星 ${vis.visStars}★`) : `直接读取黄星 ${vis.visStars}★`;
+      fieldConf.stars = "high";
+    }
   }
-  return { stars: 1, source: "needs_confirm", note: "促销遮挡且未读到性能分，请手动点选星级" };
+
+  const allHigh = Boolean(
+    bestCar &&
+    !ambiguous &&
+    fieldConf.car === "high" &&
+    fieldConf.ownership === "high" &&
+    fieldConf.stars === "high" &&
+    stars !== null
+  );
+  const needsReview = !allHigh;
+  const checked = allHigh;
+
+  return {
+    uid: bestCar ? ("ios_" + bestCar.id) : ("unm_" + Date.now() + "_" + Math.floor(Math.random() * 1e6)),
+    id: bestCar ? bestCar.id : "",
+    car: bestCar,
+    suggestedCar: carMatch.suggestedCar || null,
+    candidates,
+    ambiguous,
+    matchReason: carMatch.reason || "",
+    rawName: rawName || (iosScanState.ocrOffline ? "(离线模式：请手动选车)" : "(未能识出车名)"),
+    matchConf: bestConf,
+    owned: vis.owned,
+    isKeyLocked: vis.isKeyLocked,
+    promoBlocked: vis.promoBlocked,
+    stars,
+    ms,
+    starSource,
+    starNote,
+    fieldConf,
+    curRank: rk.cur,
+    starMaxRank: rk.max,
+    bpCur: bp.cur,
+    bpReq: bp.req,
+    checked,
+    needsReview,
+    thumb: thumb || "",
+  };
 }
 
 function iosPrepNameCanvas(cardImg, scale, tallMode) {
@@ -4807,6 +5071,7 @@ function iosWithTimeout(promise, ms, errMsg) {
 }
 
 async function iosEnsureOcrWorker(onStatus) {
+  if (iosScanState.aborted) return null;
   if (iosScanState.ocrWorker) return iosScanState.ocrWorker;
   if (iosScanState.ocrOffline) return null;
   if (!window.Tesseract) {
@@ -4817,24 +5082,27 @@ async function iosEnsureOcrWorker(onStatus) {
     ];
     let loaded = false;
     for (const u of urls) {
-      try { await iosLoadScript(u, 10000); if (window.Tesseract) { loaded = true; break; } } catch {}
+      if (iosScanState.aborted) return null;
+      try { await iosRaceTimeoutOrAbort(iosLoadScript(u, 10000), 10500, "script_timeout"); if (window.Tesseract) { loaded = true; break; } } catch {}
     }
     if (!loaded) {
-      iosScanState.ocrOffline = true;
+      if (!iosScanState.aborted) iosScanState.ocrOffline = true;
       return null;
     }
   }
+  if (iosScanState.aborted) return null;
   try {
     onStatus("正在初始化车名识别模型（纯本地运行，不上传任何图片）...");
-    const worker = await iosWithTimeout(window.Tesseract.createWorker("eng"), 20000, "ocr_init_timeout");
-    await worker.setParameters({
+    const worker = await iosRaceTimeoutOrAbort(window.Tesseract.createWorker("eng"), 20000, "ocr_init_timeout");
+    if (iosScanState.aborted) { try { worker.terminate(); } catch {} return null; }
+    await iosRaceTimeoutOrAbort(worker.setParameters({
       tessedit_pageseg_mode: "7",
       tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:-/. ",
-    });
+    }), 5000, "ocr_param_timeout");
     iosScanState.ocrWorker = worker;
     return worker;
   } catch {
-    iosScanState.ocrOffline = true;
+    if (!iosScanState.aborted) iosScanState.ocrOffline = true;
     return null;
   }
 }
@@ -4842,7 +5110,7 @@ async function iosEnsureOcrWorker(onStatus) {
 function iosMergeBestObs(existing, cand) {
   const rankKey = d => [
     d.promoBlocked ? 0 : 1,
-    ["visual_stars", "max_rank_exact", "cn_spec_exact"].includes(d.starSource) ? 1 : 0,
+    d.fieldConf && d.fieldConf.stars === "high" ? 2 : (d.fieldConf && d.fieldConf.stars === "inferred" ? 1 : 0),
     d.matchConf || 0,
     d.starMaxRank ? 1 : 0,
   ];
@@ -4877,7 +5145,21 @@ async function iosExtractImageFile(file) {
   }
 }
 
+function iosBuildVideoSampleTimes(dur) {
+  const d = Number(dur) || 0;
+  if (d <= 0) return [];
+  if (d <= 0.4) return [Math.max(0, Math.min(d * 0.5, d - 0.02))];
+  const step = Math.max(0.75, d / 75);
+  const t0 = Math.min(0.15, d * 0.15);
+  const tEnd = Math.max(t0, d - 0.08);
+  const times = [];
+  for (let t = t0; t <= tEnd + 1e-6; t += step) times.push(Number(t.toFixed(3)));
+  if (!times.length) times.push(Math.max(0, d * 0.5));
+  return times;
+}
+
 function iosSeekVideoSafe(video, targetTime, timeoutMs = 2200) {
+  if (iosScanState.aborted) return Promise.resolve(false);
   return new Promise(resolve => {
     if (video.readyState >= 2 && Math.abs((video.currentTime || 0) - targetTime) < 0.025) {
       resolve(true);
@@ -4888,13 +5170,16 @@ function iosSeekVideoSafe(video, targetTime, timeoutMs = 2200) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      iosScanState.abortListeners.delete(onAbort);
       video.removeEventListener("seeked", onSeeked);
       video.removeEventListener("error", onErr);
       resolve(ok);
     };
     const onSeeked = () => finish(true);
     const onErr = () => finish(false);
+    const onAbort = () => finish(false);
     const timer = setTimeout(() => finish(false), timeoutMs);
+    iosScanState.abortListeners.add(onAbort);
     video.addEventListener("seeked", onSeeked, { once: true });
     video.addEventListener("error", onErr, { once: true });
     try {
@@ -4911,9 +5196,26 @@ function iosSmallFrameMean(sm) {
   return sum / Math.max(1, (sm.length / 4) * 3);
 }
 
+async function iosRecognizeCanvasSafe(worker, canvas, timeoutMs = 8000) {
+  if (!worker || iosScanState.aborted) return "";
+  try {
+    const res = await iosRaceTimeoutOrAbort(worker.recognize(canvas), timeoutMs, "ocr_timeout");
+    return String(res?.data?.text || "").replace(/\s+/g, " ").trim();
+  } catch (err) {
+    // 发生超时或用户取消时立即终止卡死的 OCR worker，防止后台挂死
+    iosTerminateOcrWorker();
+    if (err && err.message === "aborted") throw err;
+    return "";
+  }
+}
+
 async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters) {
   const boxes = iosDetectCardBoxes(fr.rgba, fr.W, fr.H);
   counters.frames++;
+  if (!boxes.length) {
+    counters.nonGarageFrames++;
+    return 0;
+  }
   for (const [x1, y1, x2, y2] of boxes) {
     if (iosScanState.aborted) break;
     counters.cards++;
@@ -4922,84 +5224,39 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters) {
     const rk = iosReadRankFromRGBA(cardImg);
     const bp = iosReadBpFromRGBA(cardImg);
 
-    let rawName = "", bestCar = null, bestConf = 0;
-    if (worker) {
-      try {
-        const c3 = iosPrepNameCanvas(cardImg, 3, false);
-        const r3 = await worker.recognize(c3);
-        const t3 = String(r3?.data?.text || "").replace(/\s+/g, " ").trim();
-        const m3 = iosMatchCarName(t3, "", rk.max);
-        if (m3.car && m3.conf > bestConf) { bestCar = m3.car; bestConf = m3.conf; rawName = t3; }
-        if (bestConf < 0.85) {
+    let rawName = "";
+    let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
+    const activeWorker = iosScanState.ocrWorker || worker;
+    if (activeWorker) {
+      const c3 = iosPrepNameCanvas(cardImg, 3, false);
+      const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000);
+      if (iosScanState.aborted) break;
+      const m3 = iosMatchCarName(t3, "", rk.max);
+      if (t3) rawName = t3;
+      if (m3.car || m3.ambiguous) bestMatch = m3;
+      if (!bestMatch.car || bestMatch.conf < 0.85) {
+        const w2 = iosScanState.ocrWorker || worker;
+        if (w2 && !iosScanState.aborted) {
           const c5 = iosPrepNameCanvas(cardImg, 5, true);
-          const r5 = await worker.recognize(c5);
-          const t5 = String(r5?.data?.text || "").replace(/\s+/g, " ").trim();
+          const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000);
+          if (iosScanState.aborted) break;
           const m5 = iosMatchCarName(t5, "", rk.max);
-          if (m5.car && m5.conf > bestConf) { bestCar = m5.car; bestConf = m5.conf; rawName = t5; }
-          else if (!rawName && t5) rawName = t5;
-        }
-      } catch {}
-    }
-
-    let stars = vis.visStars, starSource = "visual_stars", starNote = `直接读取黄星 ${vis.visStars}★`;
-    if (bestCar) {
-      const ms = getMaxStars(bestCar);
-      if (vis.promoBlocked) {
-        const inf = iosInferStarWhenPromo(bestCar, vis.owned, rk.max, bp.req);
-        stars = inf.stars; starSource = inf.source; starNote = inf.note;
-      } else {
-        stars = Math.max(0, Math.min(ms, vis.visStars));
-        if (vis.owned && stars === 0) {
-          const inf = iosInferStarWhenPromo(bestCar, vis.owned, rk.max, bp.req);
-          stars = inf.stars; starSource = inf.source; starNote = inf.note;
+          if ((m5.car && (!bestMatch.car || m5.conf > bestMatch.conf)) || (!bestMatch.car && m5.ambiguous && !bestMatch.ambiguous)) {
+            bestMatch = m5;
+            if (t5) rawName = t5;
+          } else if (!rawName && t5) {
+            rawName = t5;
+          }
         }
       }
-      const needsReview = (vis.promoBlocked && starSource !== "max_rank_exact" && starSource !== "cn_spec_exact") || bestConf < 0.82;
-      const obs = {
-        uid: "ios_" + bestCar.id,
-        id: bestCar.id,
-        car: bestCar,
-        rawName,
-        matchConf: bestConf,
-        owned: vis.owned,
-        isKeyLocked: vis.isKeyLocked,
-        promoBlocked: vis.promoBlocked,
-        stars,
-        ms,
-        starSource,
-        starNote,
-        curRank: rk.cur,
-        starMaxRank: rk.max,
-        bpCur: bp.cur,
-        bpReq: bp.req,
-        checked: true,
-        needsReview,
-        thumb: iosCardToThumbDataUrl(cardImg),
-      };
-      if (byCar.has(bestCar.id)) byCar.set(bestCar.id, iosMergeBestObs(byCar.get(bestCar.id), obs));
-      else byCar.set(bestCar.id, obs);
+    }
+
+    const obs = iosEvaluateCardObservation(bestMatch, vis, rk, bp, rawName, iosCardToThumbDataUrl(cardImg));
+    if (obs.car) {
+      if (byCar.has(obs.car.id)) byCar.set(obs.car.id, iosMergeBestObs(byCar.get(obs.car.id), obs));
+      else byCar.set(obs.car.id, obs);
     } else {
-      unmatched.push({
-        uid: "unm_" + Date.now() + "_" + counters.cards,
-        id: "",
-        car: null,
-        rawName: rawName || (iosScanState.ocrOffline ? "(离线模式：请手动选车)" : "(未能识出车名)"),
-        matchConf: bestConf,
-        owned: vis.owned,
-        isKeyLocked: vis.isKeyLocked,
-        promoBlocked: vis.promoBlocked,
-        stars: vis.promoBlocked ? 1 : vis.visStars,
-        ms: 6,
-        starSource: vis.promoBlocked ? "needs_confirm" : "visual_stars",
-        starNote: vis.promoBlocked ? "促销遮挡：选定车型后自动反推星级" : `直接读取黄星 ${vis.visStars}★`,
-        curRank: rk.cur,
-        starMaxRank: rk.max,
-        bpCur: bp.cur,
-        bpReq: bp.req,
-        checked: false,
-        needsReview: true,
-        thumb: iosCardToThumbDataUrl(cardImg),
-      });
+      unmatched.push(obs);
     }
   }
   return boxes.length;
@@ -5008,6 +5265,7 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters) {
 async function iosScanVideoStreaming(file, onProgress, onFrame) {
   const url = URL.createObjectURL(file);
   const video = document.createElement("video");
+  let cvs = null, diffCvs = null;
   try {
     // 必须挂载到 DOM 且可见(opacity:0.01)并显式设置 muted+playsinline，否则 iOS Safari 硬件解码器会拒绝解码导致 seeked 永不触发
     video.muted = true;
@@ -5020,12 +5278,12 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
     video.style.cssText = "position:fixed;left:-2px;top:-2px;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
     if (document.body) document.body.appendChild(video);
     video.src = url;
-    video.load();
+    if (typeof video.load === "function") video.load();
 
-    await iosWithTimeout(new Promise((resolve, reject) => {
+    await iosRaceTimeoutOrAbort(new Promise((resolve, reject) => {
       const ok = () => resolve();
       video.addEventListener("loadeddata", ok, { once: true });
-      video.addEventListener("loadedmetadata", () => setTimeout(ok, 400), { once: true });
+      video.addEventListener("loadedmetadata", () => setTimeout(ok, 300), { once: true });
       video.addEventListener("error", () => reject(new Error("视频格式不受当前浏览器支持，建议转为 MP4 或直接截图")), { once: true });
     }), 10000, "视频元数据加载超时");
 
@@ -5035,7 +5293,7 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
     // 唤醒 iOS Safari AVFoundation 硬件解码管线
     try {
       const p = video.play();
-      if (p && p.then) await iosWithTimeout(p, 1500, "play_prime");
+      if (p && p.then) await iosRaceTimeoutOrAbort(p, 1500, "play_prime");
       video.pause();
     } catch {}
 
@@ -5043,13 +5301,14 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
     const scale = video.videoWidth > maxW ? (maxW / video.videoWidth) : 1;
     const W = Math.round(video.videoWidth * scale);
     const H = Math.round(video.videoHeight * scale);
-    const cvs = document.createElement("canvas");
+    cvs = document.createElement("canvas");
     cvs.width = W; cvs.height = H;
     const ctx = cvs.getContext("2d", { willReadFrequently: true });
-    const diffCvs = document.createElement("canvas");
+    diffCvs = document.createElement("canvas");
     diffCvs.width = 64; diffCvs.height = 32;
     const diffCtx = diffCvs.getContext("2d", { willReadFrequently: true });
 
+    const sampleTimes = iosBuildVideoSampleTimes(dur);
     const step = Math.max(0.75, dur / 75);
     let prevSmall = null;
     let validFrames = 0;
@@ -5073,14 +5332,15 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
       return true;
     };
 
-    // 策略 A：带 2.2s 超时保护的精准逐点 Seek（桌面端 & 多数 iOS Safari 最快）
+    // 策略 A：带 2.2s 超时保护的精准逐点 Seek（支持极短 0.25s 录屏与长录屏）
     let needPlaybackFallback = false;
     let seekFailures = 0;
-    for (let t = 0.2; t < dur - 0.1; t += step) {
+    for (const t of sampleTimes) {
       if (iosScanState.aborted) break;
       onProgress(t, dur, validFrames, "seek");
-      const ok = await iosSeekVideoSafe(video, Math.min(dur - 0.05, t), 2200);
+      const ok = await iosSeekVideoSafe(video, Math.min(Math.max(0, dur - 0.02), t), 2200);
       if (!ok) {
+        if (iosScanState.aborted) break;
         seekFailures++;
         if (validFrames === 0 && seekFailures >= 1) { needPlaybackFallback = true; break; }
         if (seekFailures >= 3) { needPlaybackFallback = true; break; }
@@ -5089,7 +5349,7 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
       const decoded = await captureIfChanged(t);
       if (!decoded && validFrames === 0) {
         seekFailures++;
-        if (seekFailures >= 2) { needPlaybackFallback = true; break; }
+        if (seekFailures >= 2 || sampleTimes.length === 1) { needPlaybackFallback = true; break; }
       }
       await new Promise(r => setTimeout(r, 0));
     }
@@ -5097,12 +5357,12 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
     // 策略 B：若 iOS Safari 拦截后台 seeked（卡死兜底），自动切换为静音 4x 实时播放抽帧
     if (needPlaybackFallback && !iosScanState.aborted) {
       onProgress(video.currentTime || 0, dur, validFrames, "play_fallback");
-      try { video.currentTime = Math.min(dur - 0.1, Math.max(0.1, video.currentTime || 0.1)); } catch {}
+      try { video.currentTime = Math.min(Math.max(0, dur - 0.05), Math.max(0, video.currentTime || 0)); } catch {}
       try { video.playbackRate = 4.0; } catch { try { video.playbackRate = 2.0; } catch {} }
       let playStarted = false;
       try {
         const p = video.play();
-        if (p && p.then) await iosWithTimeout(p, 2500, "play_fallback");
+        if (p && p.then) await iosRaceTimeoutOrAbort(p, 2500, "play_fallback");
         playStarted = true;
       } catch {}
 
@@ -5110,18 +5370,30 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
         throw new Error("当前 iOS 浏览器限制了后台视频解码，建议在车库直接截几张图批量导入（速度更快）");
       }
 
+      // 极短视频先尝试立刻采当前首帧
+      if (dur <= 0.5 && validFrames === 0) {
+        await new Promise(r => setTimeout(r, 120));
+        await captureIfChanged(video.currentTime || 0);
+      }
+
       let lastSampleT = -10;
       let lastWall = Date.now();
       let lastVidT = video.currentTime || 0;
-      while (!iosScanState.aborted && !video.ended && video.currentTime < dur - 0.15) {
+      const minGap = dur <= 1.0 ? Math.max(0.15, dur * 0.4) : step * 0.9;
+      while (!iosScanState.aborted && !video.ended && (video.currentTime || 0) < Math.max(0.05, dur - 0.05)) {
         const curT = video.currentTime || 0;
-        if (curT - lastSampleT >= step * 0.9) {
+        if (curT - lastSampleT >= minGap) {
           lastSampleT = curT;
           onProgress(curT, dur, validFrames, "play");
           video.pause();
           await captureIfChanged(curT);
           if (iosScanState.aborted || video.ended) break;
-          try { await video.play(); } catch { break; }
+          try {
+            const p2 = video.play();
+            if (p2 && p2.then) await iosRaceTimeoutOrAbort(p2, 2500, "play_resume_timeout");
+          } catch {
+            break;
+          }
           lastWall = Date.now();
           lastVidT = video.currentTime || curT;
         } else {
@@ -5132,29 +5404,47 @@ async function iosScanVideoStreaming(file, onProgress, onFrame) {
       }
       video.pause();
     }
+
+    if (!iosScanState.aborted && validFrames === 0) {
+      throw new Error("未能从该视频解码出有效画面（请确认视频完整且为标准 MP4/MOV）");
+    }
   } finally {
     try { video.pause(); } catch {}
-    try { video.removeAttribute("src"); video.load(); } catch {}
+    try { video.removeAttribute("src"); if (typeof video.load === "function") video.load(); } catch {}
     try { if (video.parentNode) video.parentNode.removeChild(video); } catch {}
+    try { if (cvs) { cvs.width = 0; cvs.height = 0; } if (diffCvs) { diffCvs.width = 0; diffCvs.height = 0; } } catch {}
     URL.revokeObjectURL(url);
   }
 }
 
 async function iosScanFiles(fileList) {
   const files = Array.from(fileList || []);
-  if (!files.length || iosScanState.running) return;
+  if (!files.length || iosScanState.running) return null;
   iosScanState.running = true;
   iosScanState.aborted = false;
+  iosScanState.abortListeners.clear();
 
   const progWrap = document.getElementById("iosProgressWrap");
   const progText = document.getElementById("iosProgressText");
   const barFill = document.getElementById("iosBarFill");
-  progWrap.style.display = "block";
-  barFill.style.width = "4%";
+  if (progWrap) progWrap.style.display = "block";
+  if (barFill) barFill.style.width = "4%";
 
   const setStatus = (msg, pct) => {
-    progText.textContent = msg;
-    if (pct != null) barFill.style.width = Math.max(2, Math.min(100, pct)) + "%";
+    if (progText) progText.textContent = msg;
+    if (barFill && pct != null) barFill.style.width = Math.max(2, Math.min(100, pct)) + "%";
+  };
+
+  const counters = {
+    filesTotal: files.length,
+    filesOk: 0,
+    filesFailed: 0,
+    failedFiles: [],
+    frames: 0,
+    nonGarageFrames: 0,
+    cards: 0,
+    cancelled: false,
+    statusKind: "ok",
   };
 
   try {
@@ -5165,7 +5455,6 @@ async function iosScanFiles(fileList) {
       if (prev.car) byCar.set(prev.car.id, prev);
       else unmatched.push(prev);
     }
-    const counters = { frames: 0, cards: 0 };
 
     const syncLiveResults = () => {
       iosScanState.items = [
@@ -5203,31 +5492,155 @@ async function iosScanFiles(fileList) {
               if (vfCnt % 3 === 1) syncLiveResults();
             }
           );
+          if (!iosScanState.aborted) counters.filesOk++;
         } else {
           setStatus(`正在识别截图 ${fi + 1}/${files.length}：${f.name}（累计 ${byCar.size} 辆车）...`, basePct + spanPct * 0.4);
-          const imf = await iosExtractImageFile(f);
+          const imf = await iosRaceTimeoutOrAbort(iosExtractImageFile(f), 10000, "图片解码超时或文件损坏");
           for (const fr of imf) {
             if (iosScanState.aborted) break;
             await iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters);
           }
+          if (!iosScanState.aborted) counters.filesOk++;
           syncLiveResults();
         }
       } catch (err) {
-        showToast(`跳过 ${f.name}：${err.message || "无法读取"}`, 4200);
+        if (err && err.message === "aborted") break;
+        counters.filesFailed++;
+        counters.failedFiles.push(`${f.name}(${err?.message || "无法读取"})`);
+        showToast(`读取失败 ${f.name}：${err?.message || "无法读取"}`, 4200);
       }
     }
 
     syncLiveResults();
-    setStatus(
-      iosScanState.aborted
-        ? `已手动停止：当前累计识别 ${byCar.size} 辆车${unmatched.length ? `（${unmatched.length} 张待手动指定车型）` : ""}`
-        : `✅ 识别完成！共扫描 ${counters.frames} 个有效画面、${counters.cards} 张完整车卡，去重得到 ${byCar.size} 辆车${unmatched.length ? `（另有 ${unmatched.length} 张待手动选车）` : ""}`
+    counters.cancelled = Boolean(iosScanState.aborted);
+
+    if (counters.cancelled) {
+      counters.statusKind = "cancelled";
+      setStatus(
+        `⏹ 已取消识别：已处理 ${counters.filesOk}/${counters.filesTotal} 个文件，保留已识别的 ${byCar.size} 辆车${unmatched.length ? `（另有 ${unmatched.length} 张待手动指定车型）` : ""}`,
+        100
+      );
+    } else if (counters.filesFailed > 0 && counters.filesOk === 0) {
+      counters.statusKind = "failed";
+      setStatus(`❌ 识别失败：全部 ${counters.filesFailed} 个文件无法读取（${counters.failedFiles.slice(0, 3).join("；")}）`, 100);
+    } else if (counters.cards === 0) {
+      counters.statusKind = "no_cards";
+      setStatus(
+        `⚠️ 未识别到《狂野飙车9》车库卡片：已检查 ${counters.frames} 个画面`
+        + (counters.filesFailed > 0 ? `，另有 ${counters.filesFailed} 个文件读取失败` : "")
+        + "（请确认上传的是游戏车库横屏截图或录屏）",
+        100
+      );
+    } else if (counters.filesFailed > 0) {
+      counters.statusKind = "partial";
+      setStatus(
+        `⚠️ 部分完成：成功 ${counters.filesOk} 个、失败 ${counters.filesFailed} 个；扫描 ${counters.frames} 帧、${counters.cards} 张车卡，去重得到 ${byCar.size} 辆车${unmatched.length ? `（${unmatched.length} 张待人工确认）` : ""}`,
+        100
+      );
+    } else {
+      counters.statusKind = "ok";
+      setStatus(
+        `✅ 识别完成：扫描 ${counters.frames} 个有效画面、${counters.cards} 张完整车卡，去重得到 ${byCar.size} 辆车${unmatched.length ? `（另有 ${unmatched.length} 张待人工确认）` : ""}`
         + (iosScanState.ocrOffline ? "（提示：当前离线无法加载车名 OCR，性能分/图纸/星级均已本地读出，下拉选车即可）" : ""),
-      100
-    );
+        100
+      );
+    }
+    iosScanState.lastRunStats = counters;
+    return counters;
   } finally {
     iosScanState.running = false;
+    iosScanState.abortListeners.clear();
   }
+}
+
+function iosDescribeGarageState(car, rec) {
+  if (!rec) return "未拥有";
+  const ms = getMaxStars(car);
+  if (rec.gold) return `👑 金车(${ms}★)`;
+  if (rec.own) return rec.st >= ms ? `⭐ ${ms}★满星` : `✅ ${rec.st}★`;
+  if (rec.key && rec.st > 0) return `🔑 缺钥匙 ${rec.st}★`;
+  return "⬜ 未拥有";
+}
+
+function iosBuildCandidateRawRecord(it, car) {
+  const base = getGarage(car);
+  const ms = getMaxStars(car);
+  // 保留车型固有钥匙车属性（base.key / car.g.key），已拥有时绝不覆盖为 key:false
+  const inherentKey = Boolean(base.key || (car.g && car.g.key));
+  const rawItem = {
+    owned: it.owned,
+    stars: it.stars,
+    key: Boolean(inherentKey || it.isKeyLocked),
+  };
+  // 未拥有或低于满星时显式清除金车标记，使风险变更检测准确捕获「取消金车」；满星时保留原有金车状态
+  if (!it.owned || (it.stars != null && it.stars < ms)) {
+    rawItem.gold = false;
+  }
+  if (it.owned && it.stars != null && it.stars < ms && it.bpReq != null && it.bpCur != null && it.bpReq >= it.bpCur) {
+    rawItem.nextBp = it.bpReq - it.bpCur;
+  }
+  return rawItem;
+}
+
+function iosPlanImport(checkedItems) {
+  const byId = new Map();
+  for (const it of checkedItems) {
+    if (!it || !it.car) continue;
+    const arr = byId.get(it.car.id) || [];
+    arr.push(it);
+    byId.set(it.car.id, arr);
+  }
+  const duplicates = [];
+  const invalid = [];
+  const ready = [];
+  const safe = [];
+  const risky = [];
+
+  for (const [cid, arr] of byId.entries()) {
+    const car = arr[0].car;
+    if (arr.length >= 2) {
+      duplicates.push({
+        car,
+        items: arr,
+        summary: arr.map(x => `${x.owned ? "已拥有" : (x.isKeyLocked ? "缺钥匙" : "未拥有")} ${x.stars == null ? "未知星" : x.stars + "★"}`).join(" vs "),
+      });
+      continue;
+    }
+    const it = arr[0];
+    if (it.stars == null || !Number.isInteger(it.stars)) {
+      invalid.push({ car, item: it, errors: ["星级尚未确认（未知星级禁止写入）"] });
+      continue;
+    }
+    const base = getGarage(car);
+    const rawItem = iosBuildCandidateRawRecord(it, car);
+    const res = validateAndNormalizeCarRecord(car, rawItem, base, { strict: false });
+    if (!res.ok) {
+      invalid.push({ car, item: it, errors: res.errors });
+      continue;
+    }
+    const after = res.record;
+    const risks = [];
+    if (base.own && !after.own) risks.push("取消拥有");
+    if (after.st < base.st) risks.push(`降低星级(${base.st}★→${after.st}★)`);
+    if (base.gold && !after.gold) risks.push("取消金车");
+    if (isEffectivelyMaxed(car, base) && !isEffectivelyMaxed(car, after)) risks.push("取消满星");
+
+    const entry = {
+      car,
+      item: it,
+      before: base,
+      after,
+      beforeText: iosDescribeGarageState(car, base),
+      afterText: iosDescribeGarageState(car, after),
+      unchanged: garageRecordEqual(base, after),
+      risks,
+      isRisky: risks.length > 0,
+    };
+    ready.push(entry);
+    if (entry.isRisky) risky.push(entry);
+    else safe.push(entry);
+  }
+  return { ready, safe, risky, duplicates, invalid };
 }
 
 function renderIosScanResults() {
@@ -5240,27 +5653,42 @@ function renderIosScanResults() {
 
   const items = iosScanState.items;
   if (!items.length) {
-    sumBar.style.display = "none";
-    listEl.style.display = "none";
-    applyBtn.style.display = "none";
-    clearBtn.style.display = "none";
-    expBtn.style.display = "none";
+    if (sumBar) sumBar.style.display = "none";
+    if (listEl) { listEl.style.display = "none"; listEl.innerHTML = ""; }
+    if (applyBtn) applyBtn.style.display = "none";
+    if (clearBtn) clearBtn.style.display = "none";
+    if (expBtn) expBtn.style.display = "none";
     return;
   }
 
   const matchedCnt = items.filter(x => x.car).length;
   const promoCnt = items.filter(x => x.promoBlocked).length;
-  const reviewCnt = items.filter(x => x.needsReview || !x.car).length;
-  const checkedCnt = items.filter(x => x.checked && x.car).length;
+  const reviewCnt = items.filter(x => x.needsReview || !x.car || x.stars == null).length;
+  const checkedItems = items.filter(x => x.checked && x.car);
+  const plan = iosPlanImport(checkedItems);
+  const dupIds = new Set(plan.duplicates.map(d => d.car.id));
+  const checkedCnt = checkedItems.length;
 
-  sumBar.style.display = "flex";
-  listEl.style.display = "block";
-  applyBtn.style.display = "inline-flex";
-  clearBtn.style.display = "inline-flex";
-  expBtn.style.display = "inline-flex";
-  sumText.textContent = `已识别 ${matchedCnt} 辆 · 促销反推 ${promoCnt} 辆 · 待核对 ${reviewCnt} 条 · 已勾选 ${checkedCnt} 辆`;
-  applyBtn.textContent = `✅ 合并导入已勾选的 ${checkedCnt} 辆车（支持撤销）`;
-  applyBtn.disabled = checkedCnt === 0;
+  if (sumBar) sumBar.style.display = "flex";
+  if (listEl) listEl.style.display = "block";
+  if (applyBtn) applyBtn.style.display = "inline-flex";
+  if (clearBtn) clearBtn.style.display = "inline-flex";
+  if (expBtn) expBtn.style.display = "inline-flex";
+
+  if (sumText) {
+    let txt = `已识别 ${matchedCnt} 辆 · 促销估算 ${promoCnt} 辆 · 待核对 ${reviewCnt} 条 · 已勾选 ${checkedCnt} 辆`;
+    if (plan.duplicates.length) txt += ` · 🛑 重复冲突 ${plan.duplicates.length} 辆`;
+    if (plan.risky.length) txt += ` · ⚠️ 风险变更 ${plan.risky.length} 辆`;
+    sumText.textContent = txt;
+  }
+  if (applyBtn) {
+    applyBtn.textContent = plan.duplicates.length
+      ? `🛑 请先解决 ${plan.duplicates.length} 组重复车型冲突`
+      : (plan.risky.length
+          ? `⚠️ 核对并导入 ${plan.ready.length} 辆（含 ${plan.risky.length} 辆风险变更）`
+          : `✅ 合并导入已勾选的 ${plan.ready.length} 辆车（支持撤销）`);
+    applyBtn.disabled = checkedCnt === 0 || plan.duplicates.length > 0 || plan.ready.length === 0;
+  }
 
   document.querySelectorAll("[data-ios-filter]").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.iosFilter === iosScanState.filter);
@@ -5268,167 +5696,258 @@ function renderIosScanResults() {
 
   const shown = items.filter(it => {
     if (iosScanState.filter === "promo") return it.promoBlocked;
-    if (iosScanState.filter === "review") return it.needsReview || !it.car;
+    if (iosScanState.filter === "review") return it.needsReview || !it.car || it.stars == null;
     return true;
   });
 
   const sortedCars = [...RAW_DATA.cars].sort((a, b) => b.rank - a.rank);
 
-  listEl.innerHTML = shown.map(it => {
-    const ms = it.car ? getMaxStars(it.car) : 6;
-    const rowCls = !it.car ? "ios-row err" : (it.needsReview ? "ios-row warn" : "ios-row");
-    const badge = !it.car
-      ? `<span class="ios-badge ios-badge-warn">❓ 未匹配车型</span>`
-      : (it.promoBlocked
-          ? `<span class="ios-badge ios-badge-promo">🏷️ 促销遮挡反推</span>`
-          : (it.needsReview ? `<span class="ios-badge ios-badge-warn">⚠️ 低置信度</span>` : `<span class="ios-badge ios-badge-ok">✅ 高置信度</span>`));
+  const dupBannerHtml = plan.duplicates.length
+    ? `<div style="padding:8px 12px;background:rgba(239,68,68,0.14);border-bottom:1px solid rgba(239,68,68,0.35);font-size:12px;color:#fca5a5;">
+        🛑 <b>检测到重复车型勾选：</b>${plan.duplicates.map(d => `${esc(d.car.en)}（${esc(d.summary)}）`).join("；")}。请取消多余勾选项，每辆车仅保留一条记录后再导入。
+      </div>`
+    : "";
 
-    // 为未匹配或低置信度项提供下拉选车（按 starMaxRank 合理范围优先排前）
+  const rowsHtml = shown.map(it => {
+    const ms = it.car ? getMaxStars(it.car) : 6;
+    const isDup = Boolean(it.car && dupIds.has(it.car.id));
+    const fc = it.fieldConf || { car: it.car ? "high" : "none", ownership: "high", stars: it.stars == null ? "unknown" : "high" };
+
+    // 计算导入前后变化与风险
+    let diffHtml = "";
+    let isRiskyRow = false;
+    if (it.car && it.stars != null) {
+      const base = getGarage(it.car);
+      const rawItem = iosBuildCandidateRawRecord(it, it.car);
+      const vres = validateAndNormalizeCarRecord(it.car, rawItem, base, { strict: false });
+      if (vres.ok) {
+        const after = vres.record;
+        const risks = [];
+        if (base.own && !after.own) risks.push("取消拥有");
+        if (after.st < base.st) risks.push("降低星级");
+        if (base.gold && !after.gold) risks.push("取消金车");
+        if (isEffectivelyMaxed(it.car, base) && !isEffectivelyMaxed(it.car, after)) risks.push("取消满星");
+        isRiskyRow = risks.length > 0;
+        const beforeT = iosDescribeGarageState(it.car, base);
+        const afterT = iosDescribeGarageState(it.car, after);
+        if (garageRecordEqual(base, after)) {
+          diffHtml = `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">车库变化：与当前记录一致（${esc(beforeT)}）</div>`;
+        } else if (isRiskyRow) {
+          diffHtml = `<div style="font-size:11px;color:#f87171;font-weight:700;margin-top:2px;">⚠️ 风险变化：${esc(beforeT)} → ${esc(afterT)}（${esc(risks.join("、"))}）</div>`;
+        } else {
+          diffHtml = `<div style="font-size:11px;color:#34d399;margin-top:2px;">车库变化：${esc(beforeT)} → ${esc(afterT)}</div>`;
+        }
+      }
+    }
+
+    const rowCls = (!it.car || isDup || it.stars == null)
+      ? "ios-row err"
+      : ((it.needsReview || isRiskyRow) ? "ios-row warn" : "ios-row");
+
+    let badge;
+    if (isDup) badge = `<span class="ios-badge ios-badge-warn">🛑 重复冲突</span>`;
+    else if (it.ambiguous) badge = `<span class="ios-badge ios-badge-warn">⚠️ 重名歧义（需选车）</span>`;
+    else if (!it.car) badge = `<span class="ios-badge ios-badge-warn">❓ 未匹配车型</span>`;
+    else if (it.stars == null || fc.stars === "unknown") badge = `<span class="ios-badge ios-badge-warn">⚠️ 星级未知（需确认）</span>`;
+    else if (it.promoBlocked && fc.stars === "inferred") badge = `<span class="ios-badge ios-badge-promo">🏷️ 促销估算（建议核对）</span>`;
+    else if (it.needsReview) badge = `<span class="ios-badge ios-badge-warn">⚠️ 待核对</span>`;
+    else badge = `<span class="ios-badge ios-badge-ok">✅ 高置信度</span>`;
+
+    // 为未匹配、歧义或待核对项提供下拉选车（优先展示匹配候选集，其次按性能分合理范围排序）
     let carSelectHtml = "";
-    if (!it.car || it.needsReview) {
-      const cands = it.starMaxRank
-        ? [...sortedCars].sort((a, b) => {
+    if (!it.car || it.needsReview || it.ambiguous) {
+      const candIds = new Set((it.candidates || []).map(x => x.car.id));
+      const topCands = (it.candidates || []).map(x => x.car);
+      const restCars = sortedCars.filter(c => !candIds.has(c.id));
+      const restSorted = it.starMaxRank
+        ? restCars.sort((a, b) => {
             const aOk = (it.starMaxRank <= a.rank + 35 && it.starMaxRank >= a.rank * 0.50) ? 0 : 1;
             const bOk = (it.starMaxRank <= b.rank + 35 && it.starMaxRank >= b.rank * 0.50) ? 0 : 1;
             if (aOk !== bOk) return aOk - bOk;
             return b.rank - a.rank;
           })
-        : sortedCars;
-      const opts = [`<option value="">-- 选择/更正车型 --</option>`]
-        .concat(cands.map(c => `<option value="${escapeHtml(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>[${c.cls}] ${escapeHtml(c.en)}${c.zh ? ` (${escapeHtml(c.zh)})` : ""} · 满改${c.rank}</option>`))
-        .join("");
-      carSelectHtml = `<select class="ios-car-sel" data-ios-car="${escapeHtml(it.uid)}">${opts}</select>`;
+        : restCars;
+      const optList = [`<option value="">-- 请选择/确认车型 --</option>`];
+      for (const c of topCands) {
+        optList.push(`<option value="${esc(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>⭐ 候选 [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · 满改${c.rank}</option>`);
+      }
+      for (const c of restSorted) {
+        optList.push(`<option value="${esc(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>[${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · 满改${c.rank}</option>`);
+      }
+      carSelectHtml = `<select class="ios-car-sel" data-ios-car="${esc(it.uid)}">${optList.join("")}</select>`;
     }
 
     const starBtns = Array.from({ length: ms + 1 }, (_, s) => {
       const lbl = s === 0 ? "0★" : (s === ms ? `${s}★满` : `${s}★`);
-      return `<button class="ios-mini-btn ${it.stars === s ? "active" : ""}" data-ios-st="${escapeHtml(it.uid)}" data-val="${s}">${lbl}</button>`;
+      return `<button class="ios-mini-btn ${it.stars === s ? "active" : ""}" data-ios-st="${esc(it.uid)}" data-val="${s}">${lbl}</button>`;
     }).join("");
 
     const rkStr = it.starMaxRank ? `${it.curRank ?? "-"}/${it.starMaxRank}` : "-";
     const bpStr = it.bpReq ? `${it.bpCur ?? "-"}/${it.bpReq}` : "-";
+    const canCheck = Boolean(it.car && it.stars != null);
 
     return `<div class="${rowCls}">
-      <input type="checkbox" data-ios-chk="${escapeHtml(it.uid)}" ${it.checked ? "checked" : ""} ${!it.car ? "disabled" : ""} />
-      <img class="ios-thumb" src="${it.thumb}" alt="" />
+      <input type="checkbox" data-ios-chk="${esc(it.uid)}" ${it.checked && canCheck ? "checked" : ""} ${!canCheck ? "disabled" : ""} />
+      <img class="ios-thumb" src="${esc(it.thumb)}" alt="" />
       <div>
-        <div style="font-weight:800;font-size:13px;">${it.car ? `[${it.car.cls}] ${escapeHtml(it.car.en)}` : "待手动指定车型"} ${badge}</div>
+        <div style="font-weight:800;font-size:13px;">${it.car ? `[${esc(it.car.cls)}] ${esc(it.car.en)}` : (it.ambiguous ? "存在多个候选车型（请手动选择）" : "待手动指定车型")} ${badge}</div>
         <div style="font-size:11px;color:var(--text-sub);margin-top:2px;">
-          ${it.car && it.car.zh ? `${escapeHtml(it.car.zh)} · ` : ""}分 ${rkStr} · 图纸 ${bpStr}
-          ${it.rawName ? ` · OCR:${escapeHtml(it.rawName.slice(0, 22))}` : ""}
+          ${it.car && it.car.zh ? `${esc(it.car.zh)} · ` : ""}分 ${esc(rkStr)} · 图纸 ${esc(bpStr)}
+          ${it.rawName ? ` · OCR:${esc(it.rawName.slice(0, 24))}` : ""}
         </div>
+        ${diffHtml}
         ${carSelectHtml}
       </div>
       <div>
         <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:5px;">
-          <button class="ios-mini-btn ${it.owned ? "own-active" : ""}" data-ios-own="${escapeHtml(it.uid)}" data-val="owned">✅ 已拥有</button>
-          <button class="ios-mini-btn ${!it.owned && it.isKeyLocked ? "key-active" : ""}" data-ios-own="${escapeHtml(it.uid)}" data-val="key">🔑 缺钥匙</button>
-          <button class="ios-mini-btn ${!it.owned && !it.isKeyLocked ? "unown-active" : ""}" data-ios-own="${escapeHtml(it.uid)}" data-val="unowned">⬜ 未拥有</button>
+          <button class="ios-mini-btn ${it.owned ? "own-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="owned">✅ 已拥有</button>
+          <button class="ios-mini-btn ${!it.owned && it.isKeyLocked ? "key-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="key">🔑 缺钥匙</button>
+          <button class="ios-mini-btn ${!it.owned && !it.isKeyLocked ? "unown-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="unowned">⬜ 未拥有</button>
         </div>
         <div style="display:flex;gap:4px;flex-wrap:wrap;">${starBtns}</div>
-        <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${escapeHtml(it.starNote)}</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(it.starNote)}</div>
       </div>
     </div>`;
   }).join("") || `<div style="padding:18px;text-align:center;color:var(--text-sub);font-size:13px;">当前筛选下暂无条目</div>`;
 
-  // Bind row interactions
-  listEl.querySelectorAll("[data-ios-chk]").forEach(el => {
-    el.onchange = () => {
-      const it = iosScanState.items.find(x => x.uid === el.dataset.iosChk);
-      if (it) { it.checked = el.checked; renderIosScanResults(); }
-    };
-  });
-  listEl.querySelectorAll("[data-ios-own]").forEach(el => {
-    el.onclick = () => {
-      const it = iosScanState.items.find(x => x.uid === el.dataset.iosOwn);
-      if (!it) return;
-      const v = el.dataset.val;
-      if (v === "owned") { it.owned = true; it.isKeyLocked = false; if (it.stars === 0) it.stars = 1; }
-      else if (v === "key") { it.owned = false; it.isKeyLocked = true; }
-      else { it.owned = false; it.isKeyLocked = false; it.stars = 0; }
-      renderIosScanResults();
-    };
-  });
-  listEl.querySelectorAll("[data-ios-st]").forEach(el => {
-    el.onclick = () => {
-      const it = iosScanState.items.find(x => x.uid === el.dataset.iosSt);
-      if (!it) return;
-      const st = Number(el.dataset.val);
-      it.stars = st;
-      if (st > 0 && !it.owned && !it.isKeyLocked) it.owned = true;
-      if (st === 0 && it.owned) { it.owned = false; }
-      it.starNote = `已手动确认为 ${st}★`;
-      it.needsReview = false;
-      renderIosScanResults();
-    };
-  });
-  listEl.querySelectorAll("[data-ios-car]").forEach(el => {
-    el.onchange = () => {
-      const it = iosScanState.items.find(x => x.uid === el.dataset.iosCar);
-      if (!it) return;
-      const car = RAW_DATA.cars.find(c => c.id === el.value) || null;
-      it.car = car;
-      it.id = car ? car.id : "";
-      if (car) {
-        it.ms = getMaxStars(car);
-        it.checked = true;
-        if (it.promoBlocked) {
-          const inf = iosInferStarWhenPromo(car, it.owned, it.starMaxRank, it.bpReq);
-          it.stars = inf.stars; it.starSource = inf.source; it.starNote = inf.note;
+  if (listEl) {
+    listEl.innerHTML = dupBannerHtml + rowsHtml;
+
+    // Bind row interactions
+    listEl.querySelectorAll("[data-ios-chk]").forEach(el => {
+      el.onchange = () => {
+        const it = iosScanState.items.find(x => x.uid === el.dataset.iosChk);
+        if (it && it.car && it.stars != null) { it.checked = el.checked; renderIosScanResults(); }
+      };
+    });
+    listEl.querySelectorAll("[data-ios-own]").forEach(el => {
+      el.onclick = () => {
+        const it = iosScanState.items.find(x => x.uid === el.dataset.iosOwn);
+        if (!it) return;
+        const v = el.dataset.val;
+        if (v === "owned") {
+          it.owned = true; it.isKeyLocked = false;
+          if (it.stars === 0) { it.stars = null; it.starNote = "已切换为已拥有，请点选当前星级"; if (it.fieldConf) it.fieldConf.stars = "unknown"; it.checked = false; it.needsReview = true; }
+        } else if (v === "key") {
+          it.owned = false; it.isKeyLocked = true;
         } else {
-          it.stars = Math.min(it.ms, it.stars);
+          it.owned = false; it.isKeyLocked = false; it.stars = 0;
+          if (it.fieldConf) it.fieldConf.stars = "high";
         }
-        it.needsReview = false;
-      } else {
-        it.checked = false;
-      }
-      renderIosScanResults();
-    };
-  });
+        renderIosScanResults();
+      };
+    });
+    listEl.querySelectorAll("[data-ios-st]").forEach(el => {
+      el.onclick = () => {
+        const it = iosScanState.items.find(x => x.uid === el.dataset.iosSt);
+        if (!it) return;
+        const st = Number(el.dataset.val);
+        it.stars = st;
+        if (st > 0 && !it.owned && !it.isKeyLocked) it.owned = true;
+        if (st === 0 && it.owned) { it.owned = false; }
+        it.starSource = "manual";
+        it.starNote = `已手动确认为 ${st}★`;
+        if (!it.fieldConf) it.fieldConf = {};
+        it.fieldConf.stars = "high";
+        it.fieldConf.ownership = "high";
+        if (it.car) { it.needsReview = false; it.checked = true; }
+        renderIosScanResults();
+      };
+    });
+    listEl.querySelectorAll("[data-ios-car]").forEach(el => {
+      el.onchange = () => {
+        const it = iosScanState.items.find(x => x.uid === el.dataset.iosCar);
+        if (!it) return;
+        const car = RAW_DATA.cars.find(c => c.id === el.value) || null;
+        it.car = car;
+        it.id = car ? car.id : "";
+        it.ambiguous = false;
+        if (!it.fieldConf) it.fieldConf = {};
+        if (car) {
+          it.ms = getMaxStars(car);
+          it.fieldConf.car = "high";
+          if (it.promoBlocked) {
+            const inf = iosInferStarWhenPromo(car, it.owned, it.isKeyLocked, it.starMaxRank, it.bpReq);
+            it.stars = inf.stars; it.starSource = inf.source; it.starNote = inf.note;
+            it.fieldConf.stars = inf.conf || "unknown";
+            it.needsReview = it.fieldConf.stars !== "high";
+            it.checked = it.fieldConf.stars === "high";
+          } else if (it.stars != null) {
+            it.stars = Math.min(it.ms, it.stars);
+            it.needsReview = it.fieldConf.stars !== "high";
+            it.checked = it.fieldConf.stars === "high";
+          } else {
+            it.needsReview = true;
+            it.checked = false;
+          }
+        } else {
+          it.fieldConf.car = "none";
+          it.checked = false;
+          it.needsReview = true;
+        }
+        renderIosScanResults();
+      };
+    });
+  }
 }
 
 function openIosScanModal() {
-  document.getElementById("iosScanModal").classList.add("open");
+  const m = document.getElementById("iosScanModal");
+  if (m) m.classList.add("open");
   renderIosScanResults();
 }
 
 function closeIosScanModal() {
-  if (iosScanState.running) iosScanState.aborted = true;
-  document.getElementById("iosScanModal").classList.remove("open");
+  if (iosScanState.running) iosTriggerAbort();
+  const m = document.getElementById("iosScanModal");
+  if (m) m.classList.remove("open");
 }
 
-function applyIosScanCheckedItems() {
-  const checked = iosScanState.items.filter(x => x.checked && x.car);
-  if (!checked.length) { showToast("请先勾选至少一辆已匹配的车辆"); return; }
+function commitIosPlanEntries(entries, invalidCount) {
+  if (!entries.length) {
+    showToast("没有可写入的有效车辆记录");
+    return { ok: false, count: 0 };
+  }
   const prev = cloneOverrides(overrides);
   const prevOwned = RAW_DATA.cars.filter(c => getGarage(c).own).length;
-  let okCnt = 0, failCnt = 0;
-  for (const it of checked) {
-    const car = it.car;
-    const ms = getMaxStars(car);
-    const rawItem = {
-      owned: it.owned,
-      stars: it.stars,
-      key: it.isKeyLocked,
-    };
-    if (it.owned && it.stars < ms && it.bpReq != null && it.bpCur != null && it.bpReq >= it.bpCur) {
-      rawItem.nextBp = it.bpReq - it.bpCur;
-    }
-    const base = getGarage(car);
-    const res = validateAndNormalizeCarRecord(car, rawItem, base, { strict: false });
-    if (res.ok) {
-      overrides[car.id] = res.record;
-      okCnt++;
-    } else {
-      failCnt++;
-    }
+  for (const e of entries) {
+    overrides[e.car.id] = e.after;
   }
-  if (!okCnt) { showToast("导入失败：没有通过校验的车辆记录"); return; }
   setUndoState(prev, prevOwned, "iOS 识图导入");
   saveOverrides();
   render();
   closeIosScanModal();
-  notifySaveResult(`✅ 已通过 iOS 识图合并导入 ${okCnt} 辆车${failCnt ? `（跳过 ${failCnt} 条异常）` : ""}！`);
+  notifySaveResult(`✅ 已通过 iOS 识图合并导入 ${entries.length} 辆车${invalidCount ? `（跳过 ${invalidCount} 条未确认/异常）` : ""}！`);
+  return { ok: true, count: entries.length };
+}
+
+function applyIosScanCheckedItems(opts = {}) {
+  const checked = iosScanState.items.filter(x => x.checked && x.car);
+  if (!checked.length) {
+    showToast("请先勾选至少一辆已确认的车辆");
+    return { ok: false, reason: "empty", count: 0 };
+  }
+  const plan = iosPlanImport(checked);
+  if (plan.duplicates.length > 0) {
+    const names = plan.duplicates.map(d => `${d.car.en}(${d.summary})`).join("、");
+    showToast(`🛑 存在重复车型冲突，请先取消重复项：${names}`, 4500);
+    renderIosScanResults();
+    return { ok: false, reason: "duplicates", count: 0, plan };
+  }
+  if (plan.ready.length === 0) {
+    showToast(`导入已拦截：${plan.invalid.length} 条记录星级未确认或校验不通过`, 4000);
+    return { ok: false, reason: "invalid", count: 0, plan };
+  }
+  if (plan.risky.length > 0 && !opts.allowRisky) {
+    const lines = plan.risky.map(r => `• ${r.car.en}：${r.beforeText} → ${r.afterText}（${r.risks.join("、")}）`).join("\n");
+    const msg = `本次导入包含 ${plan.risky.length} 辆有风险的覆盖变更（降星/取消拥有/取消金车或满星）：\n\n${lines}\n\n确认要覆盖这些车辆吗？（导入后仍可点顶部「↩️ 撤销导入」回滚）`;
+    openConfirmModal("⚠️ 确认风险车库变更", msg, () => {
+      commitIosPlanEntries(plan.ready, plan.invalid.length);
+    });
+    return { ok: false, reason: "needs_risk_confirm", count: 0, plan };
+  }
+  const res = commitIosPlanEntries(plan.ready, plan.invalid.length);
+  return { ...res, reason: res.ok ? "ok" : "empty", plan };
 }
 
 const _iosBind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
@@ -5461,7 +5980,7 @@ _iosBind("iosFileInput", "change", e => {
   if (e.target.files && e.target.files.length) iosScanFiles(e.target.files);
   e.target.value = "";
 });
-_iosBind("iosAbortBtn", "click", () => { iosScanState.aborted = true; });
+_iosBind("iosAbortBtn", "click", () => { iosTriggerAbort(); });
 _iosBind("iosClearBtn", "click", () => {
   iosScanState.items = [];
   const pw = document.getElementById("iosProgressWrap");
@@ -5469,10 +5988,15 @@ _iosBind("iosClearBtn", "click", () => {
   renderIosScanResults();
 });
 _iosBind("iosExportJsonBtn", "click", () => {
-  const arr = iosScanState.items.filter(x => x.checked && x.car).map(it => {
-    const ms = getMaxStars(it.car);
-    const o = { id: it.car.id, name: it.car.en, class: it.car.cls, maxRank: it.car.rank, owned: it.owned, stars: it.stars, key: it.isKeyLocked };
-    if (it.owned && it.stars < ms && it.bpReq != null && it.bpCur != null && it.bpReq >= it.bpCur) o.nextBp = it.bpReq - it.bpCur;
+  const checked = iosScanState.items.filter(x => x.checked && x.car);
+  const plan = iosPlanImport(checked);
+  if (plan.duplicates.length) {
+    showToast(`存在 ${plan.duplicates.length} 组重复车型冲突，请先取消重复项再导出`, 3800);
+    return;
+  }
+  const arr = plan.ready.map(e => {
+    const o = { id: e.car.id, name: e.car.en, class: e.car.cls, maxRank: e.car.rank, owned: e.after.own, stars: e.after.st, key: e.after.key };
+    if (e.after.nbp != null) o.nextBp = e.after.nbp;
     return o;
   });
   const blob = new Blob([JSON.stringify(arr, null, 2)], { type: "application/json" });
@@ -5483,7 +6007,7 @@ _iosBind("iosExportJsonBtn", "click", () => {
   URL.revokeObjectURL(a.href);
   showToast(`已导出 ${arr.length} 辆车的标准导入 JSON`);
 });
-_iosBind("iosApplyBtn", "click", applyIosScanCheckedItems);
+_iosBind("iosApplyBtn", "click", () => applyIosScanCheckedItems());
 document.querySelectorAll("[data-ios-filter]").forEach(btn => {
   btn.addEventListener("click", () => {
     iosScanState.filter = btn.dataset.iosFilter;
