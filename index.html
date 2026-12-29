@@ -4894,11 +4894,20 @@ function iosInferStarWhenPromo(car, owned, isKeyLocked, starMaxRank, bpReq) {
   };
 }
 
+function iosRankConsistentWithCar(car, rkMax, isGold) {
+  const maxRank = car && (car.rank || car.mr) ? Number(car.rank || car.mr) : 0;
+  if (!car || rkMax == null || !maxRank) return true;
+  if (rkMax > maxRank + 150 || rkMax < maxRank * 0.42) return false;
+  if (isGold && Math.abs(rkMax - maxRank) > 180) return false;
+  return true;
+}
+
 function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
   const bestCar = carMatch.car || null;
   const bestConf = carMatch.conf || 0;
   const ambiguous = Boolean(carMatch.ambiguous);
   const candidates = carMatch.candidates || [];
+  const rankContradiction = Boolean(bestCar && rk && rk.max != null && !iosRankConsistentWithCar(bestCar, rk.max, vis.isGold));
 
   // 分别评估车型、拥有状态、星级、图纸四项可信度
   const coloredBg = vis.coloredBg != null ? vis.coloredBg : Math.max(vis.blueRatio || 0, vis.redRatio || 0, vis.goldRatio || 0);
@@ -4906,7 +4915,7 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
     ? Boolean(vis.isGold || vis.isMaxBadge || vis.whiteRatio >= 0.14 || (coloredBg >= 0.20 && vis.whiteRatio >= 0.07) || (!vis.isKeyLocked && !vis.promoBlocked && vis.visStars >= 1 && vis.keyRatio < 0.045))
     : (vis.isKeyLocked ? vis.keyRatio >= 0.055 : (vis.whiteRatio < 0.06));
   const fieldConf = {
-    car: bestCar ? (bestConf >= 0.85 && !ambiguous ? "high" : "medium") : (ambiguous ? "ambiguous" : "none"),
+    car: bestCar ? (rankContradiction ? "low" : (bestConf >= 0.85 && !ambiguous ? "high" : "medium")) : (ambiguous ? "ambiguous" : "none"),
     ownership: ownHigh ? "high" : "low",
     stars: "unknown",
     bp: (bp && bp.req != null && bp.cur != null && bp.cur <= bp.req) ? "high" : "none",
@@ -4977,9 +4986,14 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
     }
   }
 
+  if (rankContradiction && bestCar) {
+    starNote = `⚠️ 实读性能分 ${rk.max} 与该车满改分 ${bestCar.rank || bestCar.mr || "?"} 矛盾，请人工核对（原：${starNote}）`;
+  }
+
   const allHigh = Boolean(
     bestCar &&
     !ambiguous &&
+    !rankContradiction &&
     fieldConf.car === "high" &&
     fieldConf.ownership === "high" &&
     fieldConf.stars === "high" &&
@@ -5197,23 +5211,93 @@ function iosBuildVideoSampleTimes(dur) {
 function iosComputeNameFingerprint(cardImg) {
   const { data, width: w, height: h } = cardImg;
   const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * 0.61), Math.floor(w * 0.958), Math.floor(h * 0.745));
-  const sm = iosResizeRGBA(cr, 16, 8);
-  const fp = new Uint8Array(128);
-  for (let i = 0; i < 128; i++) {
-    fp[i] = Math.round(0.299 * sm.data[i * 4] + 0.587 * sm.data[i * 4 + 1] + 0.114 * sm.data[i * 4 + 2]);
+  const sm = iosResizeRGBA(cr, 24, 10);
+  const raw = new Float32Array(240);
+  for (let i = 0; i < 240; i++) {
+    raw[i] = 0.299 * sm.data[i * 4] + 0.587 * sm.data[i * 4 + 1] + 0.114 * sm.data[i * 4 + 2];
+  }
+  const p2 = iosPercentile(raw, 2), p98 = iosPercentile(raw, 98);
+  const span = Math.max(p98 - p2, 18);
+  const fp = new Uint8Array(240);
+  for (let i = 0; i < 240; i++) {
+    const v = ((raw[i] - p2) / span) * 255;
+    fp[i] = v < 0 ? 0 : (v > 255 ? 255 : Math.round(v));
   }
   return fp;
 }
 
-function iosFindCachedNameMatch(fp, cache) {
-  if (!cache || !cache.length) return null;
-  let best = null, bestMad = 13.5;
+function iosComputeCardArtFingerprint(cardImg) {
+  const { data, width: w, height: h } = cardImg;
+  // 融合左侧车辆主体(8x8 RGB) + 右侧图纸卡面与车阶标(8x8 RGB)，共 384 字节，防止不同车误复用缓存
+  const body = iosResizeRGBA(iosCropRGBA(data, w, h, Math.floor(w * 0.06), Math.floor(h * 0.28), Math.floor(w * 0.62), Math.floor(h * 0.84)), 8, 8);
+  const art = iosResizeRGBA(iosCropRGBA(data, w, h, Math.floor(w * 0.70), Math.floor(h * 0.14), Math.floor(w * 0.95), Math.floor(h * 0.58)), 8, 8);
+  const fp = new Uint8Array(384);
+  for (let i = 0; i < 64; i++) {
+    fp[i * 3] = body.data[i * 4];
+    fp[i * 3 + 1] = body.data[i * 4 + 1];
+    fp[i * 3 + 2] = body.data[i * 4 + 2];
+    fp[192 + i * 3] = art.data[i * 4];
+    fp[192 + i * 3 + 1] = art.data[i * 4 + 1];
+    fp[192 + i * 3 + 2] = art.data[i * 4 + 2];
+  }
+  return fp;
+}
+
+function iosBuildCardCacheSig(cardImg, vis, rk, bp) {
+  return {
+    nameFp: iosComputeNameFingerprint(cardImg),
+    artFp: iosComputeCardArtFingerprint(cardImg),
+    ev: {
+      owned: Boolean(vis && vis.owned),
+      isGold: Boolean(vis && vis.isGold),
+      isMaxBadge: Boolean(vis && vis.isMaxBadge),
+      isKeyLocked: Boolean(vis && vis.isKeyLocked),
+      promoBlocked: Boolean(vis && vis.promoBlocked),
+      visStars: vis ? Number(vis.visStars || 0) : 0,
+      rkCur: rk && rk.cur != null ? rk.cur : null,
+      rkMax: rk && rk.max != null ? rk.max : null,
+      bpCur: bp && bp.cur != null ? bp.cur : null,
+      bpReq: bp && bp.req != null ? bp.req : null,
+    },
+  };
+}
+
+function iosFindCachedNameMatch(sig, cache) {
+  if (!sig || !sig.nameFp || !sig.artFp || !sig.ev || !cache || !cache.length) return null;
+  const ev = sig.ev;
+  let best = null, bestScore = 1e9;
   for (let ci = cache.length - 1; ci >= Math.max(0, cache.length - 48); ci--) {
     const entry = cache[ci];
-    let diff = 0;
-    for (let i = 0; i < 128; i++) diff += Math.abs(fp[i] - entry.fp[i]);
-    const mad = diff / 128;
-    if (mad < bestMad) { bestMad = mad; best = entry; }
+    if (!entry || !entry.nameFp || !entry.artFp || !entry.ev || !entry.match || !entry.match.car) continue;
+    const eev = entry.ev;
+    // 1) 独立视觉状态必须完全一致（禁止把金车/满星/未拥有状态串写到另一辆车）
+    if (ev.owned !== eev.owned || ev.isGold !== eev.isGold || ev.isMaxBadge !== eev.isMaxBadge || ev.isKeyLocked !== eev.isKeyLocked || ev.promoBlocked !== eev.promoBlocked) continue;
+    if (!ev.promoBlocked && ev.visStars !== eev.visStars) continue;
+
+    // 2) 独立性能分与图纸证据不得矛盾
+    if (ev.rkMax != null && !iosRankConsistentWithCar(entry.match.car, ev.rkMax, ev.isGold)) continue;
+    if (ev.rkMax != null && eev.rkMax != null && Math.abs(ev.rkMax - eev.rkMax) > 8) continue;
+    if (ev.rkCur != null && eev.rkCur != null && Math.abs(ev.rkCur - eev.rkCur) > 8) continue;
+    if (ev.bpReq != null && eev.bpReq != null && ev.bpReq !== eev.bpReq) continue;
+    if (ev.bpCur != null && eev.bpCur != null && ev.bpCur !== eev.bpCur) continue;
+
+    // 3) 对比度归一化车名指纹 + 车体/卡面 RGB 双重视觉指纹校验
+    const bothRankOk = ev.rkMax != null && eev.rkMax != null && Math.abs(ev.rkMax - eev.rkMax) <= 8;
+    const maxNameMad = bothRankOk ? 18.0 : 10.5;
+    const maxArtMad = bothRankOk ? 18.0 : 12.0;
+
+    let nDiff = 0;
+    for (let i = 0; i < 240; i++) nDiff += Math.abs(sig.nameFp[i] - entry.nameFp[i]);
+    const nameMad = nDiff / 240;
+    if (nameMad >= maxNameMad) continue;
+
+    let aDiff = 0;
+    for (let i = 0; i < 384; i++) aDiff += Math.abs(sig.artFp[i] - entry.artFp[i]);
+    const artMad = aDiff / 384;
+    if (artMad >= maxArtMad) continue;
+
+    const score = nameMad + artMad;
+    if (score < bestScore) { bestScore = score; best = entry; }
   }
   return best;
 }
@@ -5286,12 +5370,19 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
 
     let rawName = "";
     let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
-    const fp = nameCache ? iosComputeNameFingerprint(cardImg) : null;
-    const cached = fp ? iosFindCachedNameMatch(fp, nameCache) : null;
-    if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88) {
-      bestMatch = cached.match;
-      rawName = cached.rawName;
-    } else {
+    const cacheSig = nameCache ? iosBuildCardCacheSig(cardImg, vis, rk, bp) : null;
+    const cached = cacheSig ? iosFindCachedNameMatch(cacheSig, nameCache) : null;
+    let cacheAccepted = false;
+    if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88 && cached.rawName) {
+      // 用当前卡面实读性能分复验缓存车名，有任何歧义或分差不符立即回退重新 OCR
+      const reMatch = iosMatchCarName(cached.rawName, "", rk.max);
+      if (reMatch.car && !reMatch.ambiguous && reMatch.car.id === cached.match.car.id && reMatch.conf >= 0.88 && iosRankConsistentWithCar(reMatch.car, rk.max, vis.isGold)) {
+        bestMatch = reMatch;
+        rawName = cached.rawName;
+        cacheAccepted = true;
+      }
+    }
+    if (!cacheAccepted) {
       const activeWorker = iosScanState.ocrWorker || worker;
       if (activeWorker) {
         const c3 = iosPrepNameCanvas(cardImg, 3, false);
@@ -5315,8 +5406,8 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
             }
           }
         }
-        if (fp && nameCache && bestMatch.car && bestMatch.conf >= 0.88) {
-          nameCache.push({ fp, match: bestMatch, rawName });
+        if (cacheSig && nameCache && bestMatch.car && !bestMatch.ambiguous && bestMatch.conf >= 0.88 && iosRankConsistentWithCar(bestMatch.car, rk.max, vis.isGold)) {
+          nameCache.push({ nameFp: cacheSig.nameFp, artFp: cacheSig.artFp, ev: cacheSig.ev, match: bestMatch, rawName });
           if (nameCache.length > 96) nameCache.shift();
         }
       }
