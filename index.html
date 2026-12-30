@@ -815,7 +815,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
     <div class="ios-dropzone" id="iosDropzone">
       <div style="font-size:14px;font-weight:700;margin-bottom:4px;">点击选择或拖入游戏车库截图（可多选）或录屏视频（MP4 / MOV）</div>
       <div style="font-size:12px;color:var(--text-sub);line-height:1.55;">
-        拍摄小贴士：在游戏车库横向慢慢滑屏录一段视频，或分车阶截几张图；<b>促销条挡住星星、车库残缺、画面重叠都没关系</b>，只会增量合并识别到的车，不会清空你已手动记录的车。
+        拍摄小贴士：在游戏车库横向慢慢滑屏录一段视频，或分车阶截几张图；<b>促销条挡住星星、车库残缺、画面重叠都没关系</b>，只会增量合并识别到的车，不会清空你已手动记录的车。<br><span style="color:#fbbf24;">⚠️ 请用手机原画录屏/截图直接导入，切勿用微信普通转发压缩视频（会压糊英文小字；微信转发请务必勾选「原图/原视频」或发文件）。</span>
       </div>
       <input type="file" id="iosFileInput" accept="image/*,video/*" multiple style="display:none" />
     </div>
@@ -4698,13 +4698,15 @@ function iosReadRankFromRGBA(cardImg, isGoldHint) {
   const m = raw.match(/(\d{3,4})\/(\d{3,4})/);
   if (m) {
     const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
-    if (a >= 800 && a <= 6500 && b >= 800 && b <= 6500 && a <= b + 50) return { cur: a, max: b, raw };
+    if (a >= 400 && a <= 6500 && b >= 800 && b <= 6500 && a <= b + 50) return { cur: a, max: b, raw };
   }
-  // 兼容金车单性能分显示（如 "3433" / "4114"）
-  const m1 = raw.match(/(\d{4})/);
-  if (m1) {
-    const v = parseInt(m1[1], 10);
-    if (v >= 900 && v <= 6500) return { cur: v, max: v, raw };
+  // 兼容金车单性能分显示：严禁在含 "/" 的残缺双分数（如 "2421/27" / "1299/2"）上把当前分误当上限分！
+  if (!raw.includes("/")) {
+    const m1 = raw.match(/(\d{4})/);
+    if (m1) {
+      const v = parseInt(m1[1], 10);
+      if (v >= 900 && v <= 6500) return { cur: v, max: v, raw };
+    }
   }
   return { cur: null, max: null, raw };
 }
@@ -5116,27 +5118,37 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
 
 function iosPrepNameCanvas(cardImg, scale, tallMode) {
   const { data, width: w, height: h } = cardImg;
+  const effScale = (!tallMode && h < 200) ? Math.max(scale, 4) : scale;
   // tallMode 覆盖顶部品牌行(y=0.560)至多行超长车名底边(y=0.788)，配合 PSM 6 读取品牌+2~3行车名
   const yStartFrac = tallMode ? 0.560 : 0.625;
   const yEndFrac = tallMode ? 0.788 : 0.742;
   const cr = iosCropRGBA(data, w, h, Math.floor(w * 0.695), Math.floor(h * yStartFrac), Math.floor(w * 0.958), Math.floor(h * yEndFrac));
-  const up = iosResizeRGBA(cr, cr.width * scale, cr.height * scale);
+  const up = iosResizeRGBA(cr, cr.width * effScale, cr.height * effScale);
   const iw = up.width, ih = up.height, ud = up.data;
   const gray = new Float32Array(iw * ih);
   for (let i = 0; i < iw * ih; i++) {
     gray[i] = 0.299 * ud[i * 4] + 0.587 * ud[i * 4 + 1] + 0.114 * ud[i * 4 + 2];
   }
   const p2 = iosPercentile(gray, 2), p98 = iosPercentile(gray, 98);
-  const span = Math.max(p98 - p2, 10);
+  const span = Math.max(p98 - p2, 12);
   const g2 = new Uint8Array(iw * ih);
   for (let i = 0; i < iw * ih; i++) {
     let v = ((gray[i] - p2) / span) * 255;
-    if (!tallMode) v = ((v - 60) / 110) * 255;
+    // 温和对比度拉伸（保留微信压缩 1280×582 视频里的细笔画，不再把浅灰字母洗白）
+    if (!tallMode) v = ((v - 40) / 165) * 255;
     g2[i] = v < 0 ? 0 : (v > 255 ? 255 : Math.round(v));
   }
   if (!tallMode) {
+    // 清除顶部残留的黑色品牌胶囊底边（最多清顶部 18% 行），防止黑条粘连压死 Tesseract
+    const maxTopClear = Math.max(3, Math.floor(ih * 0.18));
+    for (let r = 0; r < maxTopClear; r++) {
+      let rs = 0;
+      for (let x = 0; x < iw; x++) rs += g2[r * iw + x];
+      if (rs / iw < 140 || r < 2) {
+        for (let x = 0; x < iw; x++) g2[r * iw + x] = 255;
+      } else break;
+    }
     for (let x = 0; x < iw; x++) {
-      g2[x] = 255; g2[iw + x] = 255;
       g2[(ih - 1) * iw + x] = 255; g2[(ih - 2) * iw + x] = 255;
     }
     for (let col = iw - 1; col > Math.floor(iw * 0.70); col--) {
@@ -5281,8 +5293,8 @@ function iosBuildVideoSampleTimes(dur) {
   const d = Number(dur) || 0;
   if (d <= 0) return [];
   if (d <= 0.4) return [Math.max(0, Math.min(d * 0.5, d - 0.02))];
-  // 90秒录屏覆盖 353 辆车按 ~3fps（上限 260 帧，最小步长 0.33s），减少快滑漏帧；流式处理只占 ~5MB 内存
-  const step = Math.max(0.33, d / 260);
+  // 35s 快速录屏按 ~5.5fps(0.18s) 采样减少跳页，90s 长录屏上限 260 帧；流式处理只占 ~5MB 内存
+  const step = Math.max(0.18, d / 260);
   const t0 = Math.min(0.15, d * 0.15);
   const tEnd = Math.max(t0, d - 0.08);
   const times = [];
@@ -5603,7 +5615,7 @@ function iosBracketResolveFrameSlots(slots) {
       const carR = slots[kR].bestMatch.car;
       const clsSpan = (IOS_CLS_ORD[iosEffGarageCls(carR)] ?? 9) - (IOS_CLS_ORD[iosEffGarageCls(carL)] ?? 9);
       if (clsSpan < 0 || clsSpan > 1) continue;
-      if (clsSpan === 0 && ((Number(carR.rank) || 0) - (Number(carL.rank) || 0) > 480 || (Number(carR.rank) || 0) < (Number(carL.rank) || 0))) continue;
+      if (clsSpan === 0 && ((Number(carR.rank) || 0) - (Number(carL.rank) || 0) > 1200 || (Number(carR.rank) || 0) < (Number(carL.rank) || 0))) continue;
 
       const winCars = sorted.filter(c => {
         if (anchoredIds.has(c.id)) return false;
@@ -5616,7 +5628,8 @@ function iosBracketResolveFrameSlots(slots) {
         }
         return false;
       });
-      if (!winCars.length || winCars.length > 14) continue;
+      const maxWin = clsSpan === 0 ? 36 : 14;
+      if (!winCars.length || winCars.length > maxWin) continue;
       const strictWinCars = winCars.filter(c => iosGarageOrderCmp(carL, c) <= 0 && iosGarageOrderCmp(c, carR) <= 0);
 
       const rankValid = winCars.filter(c => {
@@ -5627,6 +5640,31 @@ function iosBracketResolveFrameSlots(slots) {
       });
       if (!rankValid.length) continue;
 
+      // Tier A-Rank：金车/满星车在局部物理顺序窗口内满改分唯一精确命中（解决跨阶近分如 2627/2633/2704/2836/3627）
+      if (s.isExactMax && s.rk.max != null) {
+        const exactInWin = rankValid.filter(c => Number(c.rank) === s.rk.max);
+        if (exactInWin.length === 1) {
+          const eCar = exactInWin[0];
+          const globalConflict = !isOutlier && s.bestMatch && s.bestMatch.car && s.bestMatch.car.id !== eCar.id && s.bestMatch.conf >= 0.90;
+          if (!globalConflict) {
+            s.bestMatch = {
+              car: eCar,
+              suggestedCar: eCar,
+              conf: 0.93,
+              ambiguous: false,
+              gap: 1.0,
+              candidates: [{ car: eCar, score: 0.93 }],
+              reason: "车库顺序 + 金车/满星满改分精确命中",
+            };
+            trustedSet.add(k);
+            anchoredIds.add(eCar.id);
+            outlierSet.delete(k);
+            resolvedAny = true;
+            continue;
+          }
+        }
+      }
+
       const scored = rankValid.map(c => ({
         car: c,
         score: iosScoreCarInWindow(idxMap.get(c.id), s.rawName, s.rk.max, s.isExactMax),
@@ -5635,9 +5673,12 @@ function iosBracketResolveFrameSlots(slots) {
       const top1 = scored[0], top2 = scored[1] || null;
       const gap = top2 ? (top1.score - top2.score) : 1.0;
       const qLen = iosNormKey(s.rawName).length;
+      const wideBeginnerWin = winCars.length > 14;
+      const minScoreA = wideBeginnerWin ? 0.55 : 0.42;
+      const minGapA = wideBeginnerWin ? 0.16 : 0.14;
 
       // Tier A：局部物理窗口内，残缺 OCR + 性能分形成明确唯一胜者
-      if (qLen >= 2 && top1.score >= 0.42 && (rankValid.length === 1 || gap >= 0.14)) {
+      if (qLen >= (wideBeginnerWin ? 3 : 2) && top1.score >= minScoreA && (rankValid.length === 1 || gap >= minGapA)) {
         s.bestMatch = {
           car: top1.car,
           suggestedCar: top1.car,
@@ -5736,12 +5777,77 @@ function iosComputeScanGaps(items) {
     for (let h = 0; h < hitIdx.length - 1; h++) {
       const a = hitIdx[h], b = hitIdx[h + 1];
       const miss = b - a - 1;
-      if (miss >= 5) {
+      if (miss >= 8) {
         gaps.push({ cls, fromCar: clsCars[a].en, toCar: clsCars[b].en, missCount: miss });
       }
     }
   }
   return gaps;
+}
+
+function iosMatchByExactMaxRank(rkMax, ocrText, currentBest) {
+  if (rkMax == null || rkMax < 900 || rkMax > 6500) return null;
+  const exact = RAW_DATA.cars.filter(c => Number(c.rank) === rkMax);
+  if (exact.length !== 1) return null;
+  const near = RAW_DATA.cars.filter(c => Math.abs(Number(c.rank) - rkMax) <= 4);
+  if (near.length !== 1) return null;
+  const cand = exact[0];
+  if (currentBest && currentBest.car && currentBest.car.id !== cand.id && currentBest.conf >= 0.88) return null;
+  // 若有可读 OCR 文本，检查是否与该车大致兼容或为短/模糊文本
+  const qLen = iosNormKey(ocrText || "").length;
+  return {
+    car: cand,
+    suggestedCar: cand,
+    conf: qLen >= 2 ? 0.93 : 0.91,
+    ambiguous: false,
+    gap: 1.0,
+    candidates: [{ car: cand, score: 0.93 }],
+    reason: "金车/满星精确满改分唯一命中",
+    exactRankOnly: qLen < 2,
+  };
+}
+
+function iosPruneUnmatchedAgainstMatched(unmatchedList, byCarMap) {
+  const matchedArr = Array.from(byCarMap.values());
+  const out = [];
+  for (const u of unmatchedList) {
+    // 1) 过滤「新车型 即将推出」空白占位卡（无分、无图纸、未拥有且非钥匙车、无车名）
+    if (!u.owned && !u.isKeyLocked && u.starMaxRank == null && u.bpReq == null && iosNormKey(u.rawName).length < 2) continue;
+    // 2) 若同一张车卡已在其他更清晰帧中被成功识别进 byCar，清除旧帧残留的未匹配副本
+    let covered = false;
+    for (const m of matchedArr) {
+      if (u.owned === m.owned && u.isGold === m.isGold && u.isKeyLocked === m.isKeyLocked) {
+        if (u._artFp && m._artFp) {
+          let diff = 0;
+          for (let j = 0; j < 384; j++) diff += Math.abs(u._artFp[j] - m._artFp[j]);
+          if (diff / 384 < 20.0 && (u.starMaxRank == null || m.starMaxRank == null || Math.abs(u.starMaxRank - m.starMaxRank) <= 8)) {
+            covered = true;
+            break;
+          }
+        }
+        if (u.starMaxRank != null && m.starMaxRank != null && u.starMaxRank === m.starMaxRank && (u.bpReq == null || m.bpReq == null || u.bpReq === m.bpReq)) {
+          covered = true;
+          break;
+        }
+      }
+    }
+    if (!covered) out.push(u);
+  }
+  return out;
+}
+
+function iosIsSameUnmatchedCard(obs, sig, existingList) {
+  if (!sig || !sig.artFp || !existingList || !existingList.length) return false;
+  for (let i = existingList.length - 1; i >= Math.max(0, existingList.length - 60); i--) {
+    const ex = existingList[i];
+    if (!ex || !ex._artFp) continue;
+    if (obs.owned !== ex.owned || obs.isGold !== ex.isGold || obs.isKeyLocked !== ex.isKeyLocked || obs.promoBlocked !== ex.promoBlocked) continue;
+    if (obs.starMaxRank != null && ex.starMaxRank != null && Math.abs(obs.starMaxRank - ex.starMaxRank) > 8) continue;
+    let diff = 0;
+    for (let j = 0; j < 384; j++) diff += Math.abs(sig.artFp[j] - ex._artFp[j]);
+    if (diff / 384 < 18.0) return true;
+  }
+  return false;
 }
 
 async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameCache) {
@@ -5765,8 +5871,8 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
 
     let rawName = "";
     let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
-    const cacheSig = nameCache ? iosBuildCardCacheSig(cardImg, vis, rk, bp) : null;
-    const cached = cacheSig ? iosFindCachedNameMatch(cacheSig, nameCache) : null;
+    const cacheSig = iosBuildCardCacheSig(cardImg, vis, rk, bp);
+    const cached = nameCache ? iosFindCachedNameMatch(cacheSig, nameCache) : null;
     let cacheAccepted = false;
     if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88 && cached.rawName) {
       // 用当前卡面实读性能分复验缓存车名，有任何歧义或分差不符立即回退重新 OCR
@@ -5780,12 +5886,18 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
     if (!cacheAccepted) {
       const activeWorker = iosScanState.ocrWorker || worker;
       if (activeWorker) {
+        // 默认使用 PSM 6（兼顾单行与双行车名，避免 Tesseract.js 在 CHALLENGER\nSRT8 等双行名上用 PSM 7 失效）
         const c3 = iosPrepNameCanvas(cardImg, 3, false);
-        const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000, "7");
+        const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000, "6");
         if (iosScanState.aborted) break;
         const m3 = iosMatchCarName(t3, "", rk.max, isExactMax);
         if (t3) rawName = t3;
         if (m3.car || m3.ambiguous) bestMatch = m3;
+        // 金车/满星车若满改分全库唯一（±4分内无撞分），优先直接精确命中，大幅提升微信压缩模糊视频召回率与速度
+        if (isExactMax && (!bestMatch.car || bestMatch.conf < 0.85 || bestMatch.ambiguous)) {
+          const mExact = iosMatchByExactMaxRank(rk.max, rawName, bestMatch);
+          if (mExact) bestMatch = mExact;
+        }
         if (!bestMatch.car || bestMatch.conf < 0.85 || bestMatch.ambiguous) {
           const w2 = iosScanState.ocrWorker || worker;
           if (w2 && !iosScanState.aborted) {
@@ -5807,29 +5919,44 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
             } else if (!rawName && pickTxt) {
               rawName = pickTxt;
             }
+            if (isExactMax && (!bestMatch.car || bestMatch.conf < 0.85 || bestMatch.ambiguous)) {
+              const mExact2 = iosMatchByExactMaxRank(rk.max, rawName, bestMatch);
+              if (mExact2) bestMatch = mExact2;
+            }
           }
         }
-        if (cacheSig && nameCache && bestMatch.car && !bestMatch.ambiguous && bestMatch.conf >= 0.88 && iosRankConsistentWithCar(bestMatch.car, rk.max, vis.isGold)) {
+        if (nameCache && bestMatch.car && !bestMatch.ambiguous && !bestMatch.exactRankOnly && bestMatch.conf >= 0.88 && iosRankConsistentWithCar(bestMatch.car, rk.max, vis.isGold)) {
           nameCache.push({ nameFp: cacheSig.nameFp, artFp: cacheSig.artFp, ev: cacheSig.ev, match: bestMatch, rawName });
           if (nameCache.length > 96) nameCache.shift();
         }
+      } else if (isExactMax) {
+        const mExactOff = iosMatchByExactMaxRank(rk.max, "", bestMatch);
+        if (mExactOff) bestMatch = mExactOff;
       }
     }
-    slotEntries.push({ cardImg, vis, rk, bp, isExactMax, rawName, bestMatch });
+    slotEntries.push({ cardImg, vis, rk, bp, isExactMax, rawName, bestMatch, cacheSig });
   }
 
   // 同帧多卡列序夹逼消歧（用左右高置信度邻居把糊字/超长三行名/乐高缩小至局部候选窗口）
   if (!iosScanState.aborted && slotEntries.length >= 3) {
     iosBracketResolveFrameSlots(slotEntries);
   }
+  // 单卡孤立帧仅凭满改分且无任何 OCR 佐证时降为待核对，避免单数字误读无邻居校验直接勾选
+  if (slotEntries.length === 1 && slotEntries[0].bestMatch && slotEntries[0].bestMatch.exactRankOnly) {
+    slotEntries[0].bestMatch.conf = 0.82;
+  }
 
   for (const s of slotEntries) {
     const obs = iosEvaluateCardObservation(s.bestMatch, s.vis, s.rk, s.bp, s.rawName, iosCardToThumbDataUrl(s.cardImg));
+    obs._artFp = s.cacheSig ? s.cacheSig.artFp : null;
     if (obs.car) {
       if (byCar.has(obs.car.id)) byCar.set(obs.car.id, iosMergeBestObs(byCar.get(obs.car.id), obs));
       else byCar.set(obs.car.id, obs);
     } else {
-      unmatched.push(obs);
+      // 未匹配卡按视觉指纹 + 性能分去重，避免同一张模糊卡在多帧里重复堆成上百条「待人工确认」
+      if (!iosIsSameUnmatchedCard(obs, s.cacheSig, unmatched)) {
+        unmatched.push(obs);
+      }
     }
   }
   return boxes.length;
@@ -6031,6 +6158,9 @@ async function iosScanFiles(fileList) {
     }
 
     const syncLiveResults = () => {
+      const prunedUnm = iosPruneUnmatchedAgainstMatched(unmatched, byCar);
+      unmatched.length = 0;
+      for (const u of prunedUnm) unmatched.push(u);
       iosScanState.items = [
         ...Array.from(byCar.values()).sort((a, b) => (b.car.rank - a.car.rank) || a.car.en.localeCompare(b.car.en)),
         ...unmatched,
@@ -6238,7 +6368,7 @@ function renderIosScanResults() {
   }
 
   const matchedCnt = items.filter(x => x.car).length;
-  const promoCnt = items.filter(x => x.promoBlocked).length;
+  const promoCnt = items.filter(x => x.car && x.promoBlocked).length;
   const reviewCnt = items.filter(x => x.needsReview || !x.car || x.stars == null).length;
   const checkedItems = items.filter(x => x.checked && x.car);
   const plan = iosPlanImport(checkedItems);
@@ -6281,7 +6411,7 @@ function renderIosScanResults() {
   const gaps = iosComputeScanGaps(items);
   const gapBannerHtml = gaps.length
     ? `<div style="padding:8px 12px;background:rgba(59,130,246,0.12);border-bottom:1px solid rgba(59,130,246,0.32);font-size:12px;color:#93c5fd;">
-        💡 <b>检测到 ${gaps.length} 处可能滑屏过快的缝隙：</b>${gaps.slice(0, 4).map(g => `${esc(g.cls)}级「${esc(g.fromCar)} ～ ${esc(g.toCar)}」（约 ${g.missCount} 辆）`).join("；")}${gaps.length > 4 ? " 等" : ""}。如有漏车，只需补截对应车页再点导入即可自动合并，不会覆盖已扫车辆。
+        💡 <b>检测到 ${gaps.length} 处较大空档（可能滑屏较快，或该区间暂未拥有车辆）：</b>${gaps.slice(0, 4).map(g => `${esc(g.cls)}级「${esc(g.fromCar)} ～ ${esc(g.toCar)}」`).join("；")}${gaps.length > 4 ? " 等" : ""}。如有漏扫车辆，补截对应车页再点导入即可自动合并，不会覆盖已扫车辆。
       </div>`
     : "";
 
