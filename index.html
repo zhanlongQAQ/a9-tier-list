@@ -4839,6 +4839,9 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
     const brandHit = entry.brands.some(b => (b.length >= 4 && (q.includes(b) || qRaw.includes(b))) || (b.length === 3 && (q === b || q.startsWith(b))))
       || entry.fbrands.some(fb => (fb.length >= 4 && (qf.includes(fb) || qfRaw.includes(fb))) || (fb.length === 3 && (qf === fb || qf.startsWith(fb))));
     let sc = sBest;
+    const hasLegoOcr = /le[gc]o|technic/i.test(ocrText || "");
+    const carIsLego = /^lego\b/i.test(entry.car.en);
+    if (hasLegoOcr && !carIsLego) sc -= 0.22;
     if (ocrCls && ["D", "C", "B", "A", "S", "R"].includes(ocrCls)) {
       sc += entry.car.cls === ocrCls ? 0.05 : -0.10;
     }
@@ -4848,15 +4851,15 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
         if (diff > 35) sc -= 0.75;
         else if (diff <= 8) {
           sc += 0.14;
-          // 品牌 + 满改分精确吻合（全库 349/353 唯一；极少数同品牌同分双车会自动并列触发歧义拦截）
-          if (brandHit) sc = Math.max(sc, 0.94);
+          // 品牌 + 满改分精确吻合（全库 349/353 唯一；上限 0.90 避免干扰 1.00 精确全名匹配）
+          if (brandHit) sc = Math.max(sc, 0.90);
         }
       } else {
         if (starMaxRank > entry.car.rank + 40) sc -= 0.55;
-        else if (starMaxRank < entry.car.rank * 0.56) sc -= 0.55;
+        else if (starMaxRank < entry.car.rank * 0.36) sc -= 0.55;
         else if (Math.abs(starMaxRank - entry.car.rank) <= 6) {
-          sc += brandHit ? 0.18 : 0.08;
-          if (brandHit && q.length >= 4) sc = Math.max(sc, 0.90);
+          sc += brandHit ? 0.16 : 0.08;
+          if (brandHit && q.length >= 4) sc = Math.max(sc, 0.89);
         }
       }
     }
@@ -4872,9 +4875,10 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
   const top2 = scored[1] || null;
   const gap = top2 ? (top1.score - top2.score) : 1.0;
   const closeCands = scored.filter(x => x.score >= top1.score - 0.08).slice(0, 8);
-  const rankExactResolved = Boolean(starMaxRank && top1.car.rank > 0 && Math.abs(starMaxRank - top1.car.rank) <= 8 && gap >= 0.12 && top1.score >= 0.90);
+  const rankExactResolved = Boolean(starMaxRank && top1.car.rank > 0 && Math.abs(starMaxRank - top1.car.rank) <= 8 && gap >= 0.10 && top1.score >= 0.90);
+  const exactBeatsNonExact = Boolean(top1.isExactKey && (!top2 || !top2.isExactKey) && gap >= 0.05);
   const shortAmbig = q.length <= 3 && !rankExactResolved && (!top1.isExactKey || gap < 0.12);
-  const ambiguous = (closeCands.length >= 2 && gap < 0.08) || shortAmbig;
+  const ambiguous = (closeCands.length >= 2 && gap < 0.08 && !exactBeatsNonExact) || shortAmbig;
 
   if (ambiguous) {
     const capped = Math.round(Math.min(0.59, Math.max(0.30, top1.score - 0.35)) * 1000) / 1000;
@@ -4975,7 +4979,7 @@ function iosInferStarWhenPromo(car, owned, isKeyLocked, starMaxRank, bpReq) {
 function iosRankConsistentWithCar(car, rkMax, isGold) {
   const maxRank = car && (car.rank || car.mr) ? Number(car.rank || car.mr) : 0;
   if (!car || rkMax == null || !maxRank) return true;
-  if (rkMax > maxRank + 150 || rkMax < maxRank * 0.42) return false;
+  if (rkMax > maxRank + 150 || rkMax < maxRank * 0.36) return false;
   if (isGold && Math.abs(rkMax - maxRank) > 180) return false;
   return true;
 }
@@ -5527,30 +5531,38 @@ function iosBracketResolveFrameSlots(slots) {
   const sorted = iosGetGarageSortedCars();
   const idxMap = new Map(iosBuildCarMatchIndex().map(e => [e.car.id, e]));
 
-  // 1) 找出本帧高置信度且互相单调一致的锚点
+  // 1) 找出本帧高置信度锚点的最长单调不降子序列（LNDS），阈值与 fieldConf.car==="high" (0.85) 对齐
   const rawAnchors = [];
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
-    if (s.bestMatch && s.bestMatch.car && !s.bestMatch.ambiguous && s.bestMatch.conf >= 0.88 && iosRankConsistentWithCar(s.bestMatch.car, s.rk.max, s.vis.isGold)) {
+    if (s.bestMatch && s.bestMatch.car && !s.bestMatch.ambiguous && s.bestMatch.conf >= 0.85 && iosRankConsistentWithCar(s.bestMatch.car, s.rk.max, s.vis.isGold)) {
       rawAnchors.push(i);
     }
   }
   if (rawAnchors.length < 2) return;
 
-  // 剔除与同屏 2+ 个锚点发生顺序矛盾的孤立异常锚点
-  const trustedSet = new Set();
-  for (const idx of rawAnchors) {
-    let violations = 0;
-    for (const other of rawAnchors) {
-      if (other === idx) continue;
-      const cmp = iosGarageOrderCmp(slots[idx].bestMatch.car, slots[other].bestMatch.car);
-      if ((idx < other && cmp > 0) || (idx > other && cmp < 0)) violations++;
+  const nA = rawAnchors.length;
+  const dp = new Int32Array(nA).fill(1);
+  const prev = new Int32Array(nA).fill(-1);
+  let bestEnd = 0;
+  for (let i = 0; i < nA; i++) {
+    for (let j = 0; j < i; j++) {
+      if (iosGarageOrderCmp(slots[rawAnchors[j]].bestMatch.car, slots[rawAnchors[i]].bestMatch.car) <= 0 && dp[j] + 1 >= dp[i]) {
+        dp[i] = dp[j] + 1;
+        prev[i] = j;
+      }
     }
-    if (violations === 0 || (rawAnchors.length >= 4 && violations < 2 && rawAnchors.length - 1 - violations >= 2)) {
-      if (violations === 0) trustedSet.add(idx);
-    }
+    if (dp[i] >= dp[bestEnd]) bestEnd = i;
   }
-  if (trustedSet.size < 2) return;
+  const trustedSet = new Set();
+  for (let cur = bestEnd; cur >= 0; cur = prev[cur]) trustedSet.add(rawAnchors[cur]);
+  if (trustedSet.size < 2 || (nA >= 3 && trustedSet.size < Math.ceil(nA / 2))) return;
+
+  // 标记被多数单调锚点证伪的离群卡（例如乐高PS龙被误配成普通PS龙导致顺序越界），允许在夹逼窗口内重新纠偏
+  const outlierSet = new Set();
+  for (const idx of rawAnchors) {
+    if (!trustedSet.has(idx)) outlierSet.add(idx);
+  }
 
   // 2) 同屏车阶共识纠偏（例如 R 级卡槽中 "TUATARA" 误匹配成 S 级 SSC Tuatara 而非 R 级 Striker）
   for (let k = 0; k < slots.length; k++) {
@@ -5566,32 +5578,126 @@ function iosBracketResolveFrameSlots(slots) {
       if (mCls.car && !mCls.ambiguous && iosEffGarageCls(mCls.car) === cL && mCls.conf >= 0.80 && iosGarageOrderCmp(carL, mCls.car) <= 0 && iosGarageOrderCmp(mCls.car, carR) <= 0) {
         slots[k].bestMatch = mCls;
         trustedSet.add(k);
+        outlierSet.delete(k);
       }
     }
   }
 
   const anchoredIds = new Set([...trustedSet].map(i => slots[i].bestMatch.car.id));
 
-  // 3) 对被两个可信锚点夹在中间的未识别/低置信度/歧义卡做局部窗口夹逼消歧
+  // 3) 多轮迭代夹逼（最多 3 轮）：前轮刚解出的邻居立即成为下轮锚点，连环收窄剩余单空位（如黑梅奔 / 红秋王）
+  for (let pass = 0; pass < 3; pass++) {
+    let resolvedAny = false;
+    for (let k = 0; k < slots.length; k++) {
+      const s = slots[k];
+      if (trustedSet.has(k)) continue;
+      const isOutlier = outlierSet.has(k);
+      if (!isOutlier && s.bestMatch && s.bestMatch.car && !s.bestMatch.ambiguous && s.bestMatch.conf >= 0.88 && iosRankConsistentWithCar(s.bestMatch.car, s.rk.max, s.vis.isGold)) continue;
+
+      let kL = -1, kR = -1;
+      for (let i = k - 1; i >= 0; i--) if (trustedSet.has(i)) { kL = i; break; }
+      for (let i = k + 1; i < slots.length; i++) if (trustedSet.has(i)) { kR = i; break; }
+      if (kL < 0 || kR < 0) continue;
+
+      const carL = slots[kL].bestMatch.car;
+      const carR = slots[kR].bestMatch.car;
+      const clsSpan = (IOS_CLS_ORD[iosEffGarageCls(carR)] ?? 9) - (IOS_CLS_ORD[iosEffGarageCls(carL)] ?? 9);
+      if (clsSpan < 0 || clsSpan > 1) continue;
+      if (clsSpan === 0 && ((Number(carR.rank) || 0) - (Number(carL.rank) || 0) > 480 || (Number(carR.rank) || 0) < (Number(carL.rank) || 0))) continue;
+
+      const winCars = sorted.filter(c => {
+        if (anchoredIds.has(c.id)) return false;
+        if (iosGarageOrderCmp(carL, c) <= 0 && iosGarageOrderCmp(c, carR) <= 0) return true;
+        // 兼容国服微调满改分导致同阶相邻 ±15 分轻微错位（如 Audi R18 4705 实排在 4709~4720 之间）
+        const cCls = iosEffGarageCls(c);
+        if (clsSpan === 0 && cCls === iosEffGarageCls(carL)) {
+          const r = Number(c.rank) || 0;
+          return r >= (Number(carL.rank) || 0) - 15 && r <= (Number(carR.rank) || 0) + 15;
+        }
+        return false;
+      });
+      if (!winCars.length || winCars.length > 14) continue;
+      const strictWinCars = winCars.filter(c => iosGarageOrderCmp(carL, c) <= 0 && iosGarageOrderCmp(c, carR) <= 0);
+
+      const rankValid = winCars.filter(c => {
+        if (s.rk.max == null) return true;
+        if (!iosRankConsistentWithCar(c, s.rk.max, s.vis.isGold)) return false;
+        if (s.isExactMax && c.rank > 0 && Math.abs(c.rank - s.rk.max) > 35) return false;
+        return true;
+      });
+      if (!rankValid.length) continue;
+
+      const scored = rankValid.map(c => ({
+        car: c,
+        score: iosScoreCarInWindow(idxMap.get(c.id), s.rawName, s.rk.max, s.isExactMax),
+      })).sort((a, b) => (b.score - a.score) || (b.car.rank - a.car.rank));
+
+      const top1 = scored[0], top2 = scored[1] || null;
+      const gap = top2 ? (top1.score - top2.score) : 1.0;
+      const qLen = iosNormKey(s.rawName).length;
+
+      // Tier A：局部物理窗口内，残缺 OCR + 性能分形成明确唯一胜者
+      if (qLen >= 2 && top1.score >= 0.42 && (rankValid.length === 1 || gap >= 0.14)) {
+        s.bestMatch = {
+          car: top1.car,
+          suggestedCar: top1.car,
+          conf: Math.max(0.90, Math.min(0.96, 0.50 + top1.score * 0.48)),
+          ambiguous: false,
+          gap: Math.round(gap * 1000) / 1000,
+          candidates: scored.slice(0, 6),
+          reason: isOutlier ? "车库顺序纠偏 + 局部特征唯一命中" : "车库顺序夹逼 + 局部特征唯一命中",
+        };
+        trustedSet.add(k);
+        anchoredIds.add(top1.car.id);
+        outlierSet.delete(k);
+        resolvedAny = true;
+        continue;
+      }
+
+      // Tier B：左右紧邻直接夹逼（kR - kL === 2）且严格顺序窗口内仅有唯一 1 辆车满足性能分约束
+      const strictRankValid = strictWinCars.filter(c => rankValid.includes(c));
+      if (kR - kL === 2 && strictWinCars.length === 1 && strictRankValid.length === 1) {
+        const sCar = strictRankValid[0];
+        const globalConflict = !isOutlier && s.bestMatch && s.bestMatch.car && s.bestMatch.car.id !== sCar.id && s.bestMatch.conf >= 0.92;
+        if (!globalConflict) {
+          s.bestMatch = {
+            car: sCar,
+            suggestedCar: sCar,
+            conf: 0.90,
+            ambiguous: false,
+            gap: 1.0,
+            candidates: scored.slice(0, 6),
+            reason: isOutlier ? "车库相邻唯一空位纠偏命中" : "车库相邻唯一空位夹逼命中",
+          };
+          trustedSet.add(k);
+          anchoredIds.add(sCar.id);
+          outlierSet.delete(k);
+          resolvedAny = true;
+          continue;
+        }
+      }
+
+      // 未命中 Tier A/B 时先跳过，待迭代结束后统一填充 Tier C 精准候选
+    }
+    if (!resolvedAny) break;
+  }
+
+  // 4) Tier C：迭代结束后仍未解出的卡绝不盲猜，但把夹逼后的精准候选置于手动下拉框顶部
   for (let k = 0; k < slots.length; k++) {
     const s = slots[k];
     if (trustedSet.has(k)) continue;
-    if (s.bestMatch && s.bestMatch.car && !s.bestMatch.ambiguous && s.bestMatch.conf >= 0.88 && iosRankConsistentWithCar(s.bestMatch.car, s.rk.max, s.vis.isGold)) continue;
-
+    const isOutlier = outlierSet.has(k);
+    if (!isOutlier && s.bestMatch && s.bestMatch.car) continue;
     let kL = -1, kR = -1;
     for (let i = k - 1; i >= 0; i--) if (trustedSet.has(i)) { kL = i; break; }
     for (let i = k + 1; i < slots.length; i++) if (trustedSet.has(i)) { kR = i; break; }
     if (kL < 0 || kR < 0) continue;
-
-    const carL = slots[kL].bestMatch.car;
-    const carR = slots[kR].bestMatch.car;
+    const carL = slots[kL].bestMatch.car, carR = slots[kR].bestMatch.car;
     const clsSpan = (IOS_CLS_ORD[iosEffGarageCls(carR)] ?? 9) - (IOS_CLS_ORD[iosEffGarageCls(carL)] ?? 9);
     if (clsSpan < 0 || clsSpan > 1) continue;
     if (clsSpan === 0 && ((Number(carR.rank) || 0) - (Number(carL.rank) || 0) > 480 || (Number(carR.rank) || 0) < (Number(carL.rank) || 0))) continue;
-
     const winCars = sorted.filter(c => !anchoredIds.has(c.id) && iosGarageOrderCmp(carL, c) <= 0 && iosGarageOrderCmp(c, carR) <= 0);
     if (!winCars.length || winCars.length > 14) continue;
-
     const rankValid = winCars.filter(c => {
       if (s.rk.max == null) return true;
       if (!iosRankConsistentWithCar(c, s.rk.max, s.vis.isGold)) return false;
@@ -5599,61 +5705,21 @@ function iosBracketResolveFrameSlots(slots) {
       return true;
     });
     if (!rankValid.length) continue;
-
     const scored = rankValid.map(c => ({
       car: c,
       score: iosScoreCarInWindow(idxMap.get(c.id), s.rawName, s.rk.max, s.isExactMax),
     })).sort((a, b) => (b.score - a.score) || (b.car.rank - a.car.rank));
-
     const top1 = scored[0], top2 = scored[1] || null;
     const gap = top2 ? (top1.score - top2.score) : 1.0;
-    const qLen = iosNormKey(s.rawName).length;
-
-    // Tier A：局部物理窗口内，残缺 OCR + 性能分形成明确唯一胜者
-    if (qLen >= 2 && top1.score >= 0.42 && (rankValid.length === 1 || gap >= 0.14)) {
-      s.bestMatch = {
-        car: top1.car,
-        suggestedCar: top1.car,
-        conf: Math.max(0.90, Math.min(0.96, 0.50 + top1.score * 0.48)),
-        ambiguous: false,
-        gap: Math.round(gap * 1000) / 1000,
-        candidates: scored.slice(0, 6),
-        reason: "车库顺序夹逼 + 局部特征唯一命中",
-      };
-      anchoredIds.add(top1.car.id);
-      continue;
-    }
-
-    // Tier B：左右紧邻直接夹逼（kR - kL === 2）且全图鉴中仅有唯一 1 辆车满足顺序与性能分约束
-    if (kR - kL === 2 && winCars.length === 1 && rankValid.length === 1) {
-      const globalConflict = s.bestMatch && s.bestMatch.car && s.bestMatch.car.id !== top1.car.id && s.bestMatch.conf >= 0.92;
-      if (!globalConflict) {
-        s.bestMatch = {
-          car: top1.car,
-          suggestedCar: top1.car,
-          conf: 0.90,
-          ambiguous: false,
-          gap: 1.0,
-          candidates: scored.slice(0, 6),
-          reason: "车库相邻唯一空位夹逼命中",
-        };
-        anchoredIds.add(top1.car.id);
-        continue;
-      }
-    }
-
-    // Tier C：仍有多车并列时不盲猜，但将夹逼后的精准候选置于手动下拉框顶部
-    if (!s.bestMatch || !s.bestMatch.car) {
-      s.bestMatch = {
-        car: null,
-        suggestedCar: top1.car,
-        conf: Math.min(0.58, top1.score),
-        ambiguous: true,
-        gap: Math.round(gap * 1000) / 1000,
-        candidates: scored.slice(0, 6),
-        reason: `车库顺序缩小至 ${rankValid.length} 辆候选（${rankValid.slice(0, 3).map(c => c.en).join(" / ")}），请人工确认`,
-      };
-    }
+    s.bestMatch = {
+      car: null,
+      suggestedCar: top1.car,
+      conf: Math.min(0.58, top1.score),
+      ambiguous: true,
+      gap: Math.round(gap * 1000) / 1000,
+      candidates: scored.slice(0, 6),
+      reason: `车库顺序缩小至 ${rankValid.length} 辆候选（${rankValid.slice(0, 3).map(c => c.en).join(" / ")}），请人工确认`,
+    };
   }
 }
 
