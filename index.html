@@ -584,28 +584,48 @@ tbody tr:hover { background: var(--bg-card-hover); }
 .toast.show { opacity: 1; transform: translateY(0); }
 
 /* iOS Screenshot / Video Scanner Modal */
-.ios-modal { max-width: 860px; max-height: 88vh; display: flex; flex-direction: column; }
+.ios-modal { max-width: 920px; width: 94vw; max-height: 92vh; display: flex; flex-direction: column; }
+.ios-modal.has-results { height: 90vh; }
 .ios-dropzone {
   border: 2px dashed var(--border-strong); border-radius: 12px;
-  padding: 18px 16px; text-align: center; background: var(--bg-elev);
+  padding: 16px 14px; text-align: center; background: var(--bg-elev);
   cursor: pointer; transition: border-color .15s, background .15s;
 }
 .ios-dropzone:hover, .ios-dropzone.dragover { border-color: var(--accent); background: rgba(56,189,248,0.08); }
-.ios-progress-wrap { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg-elev); border: 1px solid var(--border); }
-.ios-bar { height: 8px; background: var(--bg-soft); border-radius: 999px; overflow: hidden; margin-top: 6px; }
+.ios-compact-bar {
+  display: none; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: 10px; background: var(--bg-elev);
+  border: 1px solid var(--border); font-size: 12px; margin-bottom: 6px;
+}
+.ios-progress-wrap { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--bg-elev); border: 1px solid var(--border); }
+.ios-bar { height: 7px; background: var(--bg-soft); border-radius: 999px; overflow: hidden; margin-top: 5px; }
 .ios-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #818cf8); transition: width .2s; }
-.ios-results-scroll { flex: 1; overflow-y: auto; margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elev); max-height: 46vh; }
+.ios-results-scroll {
+  flex: 1; min-height: 220px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  margin-top: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elev);
+}
 .ios-row {
-  display: grid; grid-template-columns: 24px 128px minmax(170px, 1.2fr) minmax(220px, 1.4fr);
+  display: grid; grid-template-columns: 24px 136px minmax(170px, 1.2fr) minmax(220px, 1.4fr);
   gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border);
 }
 .ios-row:last-child { border-bottom: none; }
 .ios-row.warn { background: rgba(245,158,11,0.07); }
 .ios-row.err { background: rgba(239,68,68,0.07); }
-.ios-thumb { width: 124px; height: 62px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; }
+.ios-thumb-wrap { position: relative; display: inline-block; cursor: zoom-in; }
+.ios-thumb { width: 132px; height: 66px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #0f172a; display: block; }
+.ios-thumb-zoom-hint {
+  position: absolute; right: 3px; bottom: 3px; font-size: 10px; line-height: 1;
+  background: rgba(15,23,42,0.78); color: #e2e8f0; padding: 2px 4px; border-radius: 4px; pointer-events: none;
+}
+.ios-zoom-overlay {
+  position: fixed; inset: 0; z-index: 9999; background: rgba(2,6,23,0.92);
+  display: none; flex-direction: column; align-items: center; justify-content: center; padding: 16px;
+}
+.ios-zoom-overlay.open { display: flex; }
+.ios-zoom-overlay img { max-width: 96vw; max-height: 75vh; border-radius: 10px; border: 1px solid var(--border-strong); box-shadow: 0 12px 40px rgba(0,0,0,0.65); }
 .ios-mini-btn {
   border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
-  padding: 3px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+  padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
 }
 .ios-mini-btn.active { background: #f59e0b; border-color: #f59e0b; color: #111; }
 .ios-mini-btn.own-active { background: #10b981; border-color: #10b981; color: #052e16; }
@@ -617,13 +637,26 @@ tbody tr:hover { background: var(--bg-card-hover); }
 .ios-badge-warn { background: rgba(245,158,11,0.18); color: #fbbf24; }
 .ios-car-sel {
   width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
-  border-radius: 6px; padding: 4px 6px; font-size: 12px; margin-top: 4px;
+  border-radius: 8px; padding: 6px 8px; font-size: 13px; margin-top: 6px; min-height: 36px;
 }
 
 @media (max-width: 720px) {
-  .ios-row { grid-template-columns: 22px 96px 1fr; }
-  .ios-row > div:last-child { grid-column: 1 / -1; }
-  .ios-thumb { width: 92px; height: 46px; }
+  #iosScanModal { padding: 0; align-items: flex-end; }
+  .ios-modal {
+    width: 100vw; max-width: 100vw; height: 96dvh; max-height: 96dvh;
+    border-radius: 16px 16px 0 0; padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+  }
+  .ios-modal .modal-hd { margin-bottom: 8px; }
+  .ios-modal.has-results .ios-hd-sub { display: none; }
+  .ios-modal .modal-ft { margin-top: 8px; gap: 6px; }
+  .ios-modal .modal-ft .btn { padding: 7px 10px; font-size: 12px; }
+  .ios-modal .modal-ft #iosApplyBtn { width: 100%; justify-content: center; padding: 10px 12px; font-size: 13px; }
+  .ios-results-scroll { min-height: 0; margin-top: 6px; }
+  .ios-row { grid-template-columns: 24px 116px 1fr; gap: 8px; padding: 10px; }
+  .ios-row > div:last-child { grid-column: 1 / -1; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.15); }
+  .ios-thumb { width: 112px; height: 56px; }
+  .ios-mini-btn { padding: 6px 9px; font-size: 12px; }
+  .ios-car-sel { font-size: 14px; min-height: 40px; }
   .gt-grid { grid-template-columns: 1fr; }
   .wall-row { grid-template-columns: 1fr; }
   .wall-label { flex-direction: row; justify-content: space-between; padding: 8px 12px; }
@@ -803,13 +836,18 @@ tbody tr:hover { background: var(--bg-card-hover); }
 
 <!-- iOS Screenshot & Screen-Recording Scanner Modal -->
 <div class="modal-bg" id="iosScanModal">
-  <div class="modal ios-modal">
+  <div class="modal ios-modal" id="iosModalBox">
     <div class="modal-hd">
       <div>
         <div style="font-weight:800;font-size:15px;">📱 iOS 车库截图 / 录屏自动识图导入</div>
-        <div style="font-size:12px;color:var(--text-sub);">纯本地浏览器运行 · 不上传图片视频 · 自动过滤边缘半卡、识别钥匙车并反推粉色促销遮挡星级</div>
+        <div class="ios-hd-sub" style="font-size:12px;color:var(--text-sub);">纯本地浏览器运行 · 不上传图片视频 · 自动过滤边缘半卡、识别钥匙车并反推粉色促销遮挡星级</div>
       </div>
       <button class="modal-close" id="iosClose">×</button>
+    </div>
+
+    <div class="ios-compact-bar" id="iosCompactAddBar">
+      <span id="iosCompactInfo" style="color:var(--text-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已扫完</span>
+      <button class="ios-mini-btn" id="iosCompactAddBtn" style="flex-shrink:0;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.4);color:#7dd3fc;">➕ 补传图/录屏</button>
     </div>
 
     <div class="ios-dropzone" id="iosDropzone">
@@ -828,24 +866,30 @@ tbody tr:hover { background: var(--bg-card-hover); }
       <div class="ios-bar"><div class="ios-bar-fill" id="iosBarFill"></div></div>
     </div>
 
-    <div id="iosSummaryBar" style="display:none;margin-top:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;">
+    <div id="iosSummaryBar" style="display:none;margin-top:6px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;">
       <div id="iosSummaryText" style="font-weight:700;"></div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <div style="display:flex;gap:5px;flex-wrap:wrap;">
         <button class="ios-mini-btn active" data-ios-filter="all">全部</button>
-        <button class="ios-mini-btn" data-ios-filter="promo">🏷️ 促销反推</button>
+        <button class="ios-mini-btn" data-ios-filter="promo">🏷️ 促销估算</button>
         <button class="ios-mini-btn" data-ios-filter="review">⚠️ 待核对</button>
       </div>
     </div>
 
     <div class="ios-results-scroll" id="iosResultsList" style="display:none"></div>
 
-    <div class="modal-ft" style="flex-wrap:wrap;margin-top:12px;">
-      <button class="btn" id="iosClearBtn" style="display:none">🗑️ 清空结果</button>
-      <button class="btn" id="iosExportJsonBtn" style="display:none">📥 导出识别 JSON</button>
+    <div class="modal-ft" style="flex-wrap:wrap;margin-top:10px;">
+      <button class="btn" id="iosClearBtn" style="display:none">🗑️ 清空</button>
+      <button class="btn" id="iosExportJsonBtn" style="display:none">📥 导出 JSON</button>
       <button class="btn" id="iosCancelBtn">关闭</button>
       <button class="btn btn-primary" id="iosApplyBtn" style="display:none">✅ 合并导入已勾选车辆（支持撤销）</button>
     </div>
   </div>
+</div>
+
+<div class="ios-zoom-overlay" id="iosZoomOverlay">
+  <img id="iosZoomImg" src="" alt="车卡放大预览" />
+  <div id="iosZoomCaption" style="margin-top:10px;font-size:13px;color:#e2e8f0;text-align:center;"></div>
+  <button class="btn" style="margin-top:12px;" id="iosZoomClose">点击任意处关闭放大图</button>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -4481,6 +4525,26 @@ function iosAnalyzeCardVisuals(cardImg) {
 
   let owned = isGold || isMaxBadge || whiteRatio >= 0.14 || (coloredBg >= 0.20 && whiteRatio >= 0.07);
   const isKeyLocked = !owned && keyRatio >= 0.055;
+  // 缺钥匙暗卡的星级会被游戏压暗（V≈0.22~0.30），若标准阈值未检出黄星则用暗星阈值补测一次
+  if (isKeyLocked && !promoBlocked && visStars === 0) {
+    const sy0 = Math.floor(h * 0.03), sy1 = Math.floor(h * 0.15);
+    const slotStart = 0.022, slotPitch = 0.0405, slotW = 0.036;
+    const minPx = Math.max(6, Math.round((sy1 - sy0) * (w * slotW) * 0.065));
+    for (let k = 0; k < 6; k++) {
+      const sx0 = Math.max(0, Math.round(w * (slotStart + k * slotPitch)));
+      const sx1 = Math.min(w, Math.round(w * (slotStart + k * slotPitch + slotW)));
+      let yCnt = 0;
+      for (let y = sy0; y < sy1; y++) {
+        for (let x = sx0; x < sx1; x++) {
+          const o = (y * w + x) * 4;
+          const [hh, ss, vv] = iosRgbToHsv(data[o], data[o + 1], data[o + 2]);
+          if (hh >= 24 && hh <= 66 && ss >= 0.24 && vv >= 0.21) yCnt++;
+        }
+      }
+      if (yCnt >= minPx) visStars = k + 1;
+      else break;
+    }
+  }
   // 非钥匙车只要有 >=1 颗黄星且无钥匙圆环，必为已拥有（兼容特殊暗色/紫色卡底如 Lotus E-R9）
   if (!owned && !isKeyLocked && !promoBlocked && visStars >= 1 && keyRatio < 0.045) {
     owned = true;
@@ -4938,8 +5002,19 @@ function iosInferStarWhenPromo(car, owned, isKeyLocked, starMaxRank, bpReq) {
       if (Number(b) === bpReq) bpHints.push(Number(stS));
     }
   }
-  const curve = (spAll.curves && (spAll.curves[String(ms)] || spAll.curves[ms]))
-    || Array.from({ length: ms }, (_, i) => 0.78 + (0.22 * i) / Math.max(1, ms - 1));
+  // 分档校准星级分比例曲线：高分 S/R 车(>=4750) 1★ 起点约 0.79；D/C/B/A/低分 S 车(<4750) 1★ 起点约 0.58~0.65
+  const lowMidCurves = {
+    3: [0.66, 0.83, 1.0],
+    4: [0.62, 0.74, 0.87, 1.0],
+    5: [0.58, 0.72, 0.80, 0.89, 1.0],
+    6: [0.65, 0.73, 0.795, 0.855, 0.925, 1.0],
+  };
+  const isHighSR = (car.cls === "R") || (maxRank >= 4750);
+  const curve = isHighSR
+    ? ((spAll.curves && (spAll.curves[String(ms)] || spAll.curves[ms]))
+        || Array.from({ length: ms }, (_, i) => 0.78 + (0.22 * i) / Math.max(1, ms - 1)))
+    : (lowMidCurves[ms] || (spAll.curves && (spAll.curves[String(ms)] || spAll.curves[ms]))
+        || Array.from({ length: ms }, (_, i) => 0.60 + (0.40 * i) / Math.max(1, ms - 1)));
   const bpTyp = (spAll.bp_typ && (spAll.bp_typ[String(ms)] || spAll.bp_typ[ms])) || {};
 
   // 仅靠比例曲线与部分国服图纸分母属于「参考估算」，绝不标为精确识别，必须人工核对后勾选
@@ -5182,10 +5257,10 @@ function iosCardToThumbDataUrl(cardImg) {
   const ctx = cvs.getContext("2d");
   ctx.putImageData(new ImageData(cardImg.data, cardImg.width, cardImg.height), 0, 0);
   const out = document.createElement("canvas");
-  out.width = 160; out.height = 80;
+  out.width = 320; out.height = 160;
   const octx = out.getContext("2d");
-  octx.drawImage(cvs, 0, 0, 160, 80);
-  return out.toDataURL("image/jpeg", 0.78);
+  octx.drawImage(cvs, 0, 0, 320, 160);
+  return out.toDataURL("image/jpeg", 0.82);
 }
 
 function iosLoadScript(url, timeoutMs = 10000) {
@@ -6254,6 +6329,7 @@ async function iosScanFiles(fileList) {
   } finally {
     iosScanState.running = false;
     iosScanState.abortListeners.clear();
+    renderIosScanResults();
   }
 }
 
@@ -6350,6 +6426,12 @@ function iosPlanImport(checkedItems) {
 }
 
 function renderIosScanResults() {
+  const modalBox = document.getElementById("iosModalBox");
+  const dropzone = document.getElementById("iosDropzone");
+  const compactBar = document.getElementById("iosCompactAddBar");
+  const compactInfo = document.getElementById("iosCompactInfo");
+  const progWrap = document.getElementById("iosProgressWrap");
+  const abortBtn = document.getElementById("iosAbortBtn");
   const sumBar = document.getElementById("iosSummaryBar");
   const sumText = document.getElementById("iosSummaryText");
   const listEl = document.getElementById("iosResultsList");
@@ -6358,6 +6440,22 @@ function renderIosScanResults() {
   const expBtn = document.getElementById("iosExportJsonBtn");
 
   const items = iosScanState.items;
+  const hasResults = items.length > 0;
+  if (modalBox) modalBox.classList.toggle("has-results", hasResults);
+  if (abortBtn) abortBtn.style.display = iosScanState.running ? "inline-flex" : "none";
+
+  // 扫出结果且非运行中时，自动折叠大上传区和进度条，把手机屏 70%+ 空间还给结果核对列表
+  if (hasResults && !iosScanState.running) {
+    if (dropzone) dropzone.style.display = "none";
+    if (progWrap) progWrap.style.display = "none";
+    if (compactBar) compactBar.style.display = "flex";
+    const pTxt = document.getElementById("iosProgressText");
+    if (compactInfo) compactInfo.textContent = (pTxt && pTxt.textContent) ? pTxt.textContent : `已识别 ${items.filter(x => x.car).length} 辆`;
+  } else {
+    if (dropzone) dropzone.style.display = iosScanState.running ? "none" : "block";
+    if (compactBar) compactBar.style.display = "none";
+  }
+
   if (!items.length) {
     if (sumBar) sumBar.style.display = "none";
     if (listEl) { listEl.style.display = "none"; listEl.innerHTML = ""; }
@@ -6368,7 +6466,8 @@ function renderIosScanResults() {
   }
 
   const matchedCnt = items.filter(x => x.car).length;
-  const promoCnt = items.filter(x => x.car && x.promoBlocked).length;
+  // 仅统计真正靠曲线估算的促销车（排除金车/满星角标已 100% 精确确定星级的车）
+  const promoCnt = items.filter(x => x.car && x.starSource === "rank_bp_estimated").length;
   const reviewCnt = items.filter(x => x.needsReview || !x.car || x.stars == null).length;
   const checkedItems = items.filter(x => x.checked && x.car);
   const plan = iosPlanImport(checkedItems);
@@ -6401,7 +6500,7 @@ function renderIosScanResults() {
   });
 
   const shown = items.filter(it => {
-    if (iosScanState.filter === "promo") return it.promoBlocked;
+    if (iosScanState.filter === "promo") return Boolean(it.car && it.starSource === "rank_bp_estimated");
     if (iosScanState.filter === "review") return it.needsReview || !it.car || it.stars == null;
     return true;
   });
@@ -6504,7 +6603,10 @@ function renderIosScanResults() {
 
     return `<div class="${rowCls}">
       <input type="checkbox" data-ios-chk="${esc(it.uid)}" ${it.checked && canCheck ? "checked" : ""} ${!canCheck ? "disabled" : ""} />
-      <img class="ios-thumb" src="${esc(it.thumb)}" alt="" />
+      <span class="ios-thumb-wrap" data-ios-zoom="${esc(it.uid)}" title="点击放大查看原车卡">
+        <img class="ios-thumb" src="${esc(it.thumb)}" alt="" />
+        <span class="ios-thumb-zoom-hint">🔍</span>
+      </span>
       <div>
         <div style="font-weight:800;font-size:13px;">${it.car ? `[${esc(it.car.cls)}] ${esc(it.car.en)}` : (it.ambiguous ? "存在多个候选车型（请手动选择）" : "待手动指定车型")} ${badge}</div>
         <div style="font-size:11px;color:var(--text-sub);margin-top:2px;">
@@ -6568,6 +6670,18 @@ function renderIosScanResults() {
         it.fieldConf.ownership = "high";
         if (it.car) { it.needsReview = false; it.checked = true; }
         renderIosScanResults();
+      };
+    });
+    listEl.querySelectorAll("[data-ios-zoom]").forEach(el => {
+      el.onclick = () => {
+        const it = iosScanState.items.find(x => x.uid === el.dataset.iosZoom);
+        if (!it || !it.thumb) return;
+        const ov = document.getElementById("iosZoomOverlay");
+        const im = document.getElementById("iosZoomImg");
+        const cap = document.getElementById("iosZoomCaption");
+        if (im) im.src = it.thumb;
+        if (cap) cap.textContent = `${it.car ? `[${it.car.cls}] ${it.car.en}` : "待选车型"} · 分 ${it.starMaxRank ? `${it.curRank ?? "-"}/${it.starMaxRank}` : "-"} · 图纸 ${it.bpReq ? `${it.bpCur ?? "-"}/${it.bpReq}` : "-"}`;
+        if (ov) ov.classList.add("open");
       };
     });
     listEl.querySelectorAll("[data-ios-car]").forEach(el => {
@@ -6703,6 +6817,9 @@ _iosBind("iosFileInput", "change", e => {
   e.target.value = "";
 });
 _iosBind("iosAbortBtn", "click", () => { iosTriggerAbort(); });
+_iosBind("iosCompactAddBtn", "click", () => { const fi = document.getElementById("iosFileInput"); if (fi) fi.click(); });
+_iosBind("iosZoomOverlay", "click", () => { const ov = document.getElementById("iosZoomOverlay"); if (ov) ov.classList.remove("open"); });
+_iosBind("iosZoomClose", "click", () => { const ov = document.getElementById("iosZoomOverlay"); if (ov) ov.classList.remove("open"); });
 _iosBind("iosClearBtn", "click", () => {
   iosScanState.items = [];
   const pw = document.getElementById("iosProgressWrap");
