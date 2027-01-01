@@ -750,7 +750,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
       <h3>2. 怎么录入自己的车库？（三种方式任选）</h3>
       <ul>
         <li><b>方式 A · 安卓玩家一键导入 JSON（最快）</b>：
-          <br/>如果你有安卓设备，可以用车友常用的 <b>「A9 车库导出」</b> 工具直接读取游戏内的真实车库，导出一个 <span class="kbd">.json</span> 文件；然后点本页面右上角 <span class="kbd">📂 导入 JSON</span> 选择该文件，即可一次性自动匹配并导入全部车辆的拥有状态与星级！</li>
+          <br/>如果你有安卓设备，可以用常用的 <b>「A9 车库导出」</b> 工具直接读取游戏内的真实车库，导出一个 <span class="kbd">.json</span> 文件；然后点本页面右上角 <span class="kbd">📂 导入 JSON</span> 选择该文件，即可一次性自动匹配并导入全部车辆的拥有状态与星级！</li>
         <li><b>方式 B · 苹果 iOS 截图 / 录屏自动识图（零安装，推荐 iPhone / iPad）</b>：
           <br/>苹果端导不出 JSON？直接在游戏车库里<b>横向慢慢滑动录屏</b>（或翻页截几张图），点右上角 <span class="kbd">📱 iOS 识图</span> 选图/选视频即可在本地浏览器自动识别！即使遇到<b>粉色促销倒计时条挡住星星</b>，也能结合性能分上限与升星图纸分母自动反推星级；支持残缺车库增量合并，导入前会带缩略图让你 1 秒核对。</li>
         <li><b>方式 C · 网页内手动快填（通用，30 秒搞定）</b>：
@@ -2017,17 +2017,18 @@ function renderWelcomeBanner() {
   const ovCount = Object.keys(overrides).length;
   return `<div class="guide-banner">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-      <div style="font-weight:800;font-size:15px;">👋 欢迎使用 A9 国服强度榜 & 万能卡助手（车友空白初始版）</div>
+      <div style="font-weight:800;font-size:15px;">👋 欢迎使用 A9 国服强度榜 & 车库养车规划</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button class="btn btn-primary" id="wbQuick">⚡ 开启快捷改星（手动填）</button>
-        <button class="btn" id="wbImport">📂 导入车库 JSON（安卓导出）</button>
+        <button class="btn btn-primary" id="wbIosScan">📱 录屏 / 截图自动识图</button>
+        <button class="btn" id="wbImport">📂 导入车库 JSON</button>
+        <button class="btn" id="wbQuick">⚡ 快捷改星</button>
         <button class="btn" id="wbMore">📖 完整教程</button>
         <button class="btn" id="wbDismiss">知道了，收起</button>
       </div>
     </div>
     <div class="guide-steps">
-      <div class="guide-step"><b>① 默认从零开始，数据只存本机</b><br/>当前车库为空白（已录 ${ovCount} 辆），你可以直接看全服 <b>9 大多人段位</b> & <b>6 大等级排行</b>，录入的车库仅保存在你自己浏览器里。</div>
-      <div class="guide-step"><b>② 安卓可用 JSON 一键导入</b><br/>安卓玩家用 <b>「A9 车库导出」</b> 导出游戏车库 <code>.json</code> 文件后，点右上角 <b>📂 导入 JSON</b> 即可自动同步全车库星级。</div>
+      <div class="guide-step"><b>① 数据只存本机，打开即用</b><br/>当前已记录 ${ovCount} 辆车，你可以直接查看全服 <b>9 大多人段位</b> & <b>6 大等级排行</b>，录入的车库仅保存在你自己浏览器里。</div>
+      <div class="guide-step"><b>② 录屏识图 / JSON 一键录入</b><br/>iOS 与免 Root 手机直接点 <b>📱 录屏识图</b> 传入车库录屏/截图自动识别；安卓 Root 玩家可直接 <b>📂 导入 JSON</b> 同步全车库。</div>
       <div class="guide-step"><b>③ 也能 30 秒手动快填主力</b><br/>点 <b>⚡ 快捷改星</b> 直接在表格里点 1★~6★ / 满星；改完一处，<b>养车优先级</b>和<b>万能卡给谁</b>全站自动实时更新！</div>
     </div>
   </div>`;
@@ -2682,7 +2683,7 @@ function render() {
     qBtn.textContent = state.quickEdit ? "⚡ 快捷改星: 开" : "⚡ 快捷改星: 关";
   }
   document.getElementById("metaSub").textContent = IS_SHARE
-    ? `车友通用版（从零开始）· 全车库 ${RAW_DATA.cars.length} 辆 · 9 段位 + 6 等级 · 榜单 ${RAW_DATA.updated_tiers || "-"}${ovCount > 0 ? ` · 已记录 ${ovCount} 辆` : ""}`
+    ? `全车库 ${RAW_DATA.cars.length} 辆 · 9 段位 + 6 等级 · 榜单 ${RAW_DATA.updated_tiers || "-"}${ovCount > 0 ? ` · 已记录 ${ovCount} 辆` : ""}`
     : `全车库 ${RAW_DATA.cars.length} 辆 · 9 段位 + 6 等级 · 车库快照 ${RAW_DATA.updated_garage || "-"}${ovCount > 0 ? ` · 已实时修改 ${ovCount} 辆` : ""}`;
   const app = document.getElementById("app");
   const storageBanner = storageWriteFailed
@@ -2759,6 +2760,8 @@ function bindSearchInput(id, stateKey) {
 }
 
 function bindDynamicEvents() {
+  const wbS = document.getElementById("wbIosScan");
+  if (wbS) wbS.onclick = () => openIosScanModal();
   const wbQ = document.getElementById("wbQuick");
   if (wbQ) wbQ.onclick = () => { state.quickEdit = true; render(); showToast("已开启快捷改星：直接点行内星级按钮即可录入！"); };
   const wbI = document.getElementById("wbImport");
