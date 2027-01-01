@@ -6049,6 +6049,112 @@ function iosMatchByExactMaxRank(rkMax, ocrText, currentBest) {
   };
 }
 
+// 全库 353 车逐星精确表反查：用 (可见星级 + 星级改满分 + 图纸分母 + 局部OCR) 捞回字糊但分数清晰的真实车卡，避免被误折叠
+function iosMatchByStarRankSpec(vis, rk, bp, ocrText, currentBest) {
+  const rkMax = rk && rk.max != null ? Number(rk.max) : null;
+  if (rkMax == null || rkMax < 800 || rkMax > 6500) return null;
+  if (currentBest && currentBest.car && !currentBest.ambiguous && currentBest.conf >= 0.85) return null;
+  const spCars = (RAW_DATA.star_specs && RAW_DATA.star_specs.cars) || {};
+  const qNorm = iosNormKey(ocrText || "");
+  const qFuzzy = iosOcrFuzzyKey(ocrText || "");
+  const digitsInOcr = (String(ocrText || "").match(/\d{2,}/g) || []);
+  const idx = iosBuildCarMatchIndex();
+  const idxById = new Map(idx.map(e => [e.car.id, e]));
+  const useExactStar = Boolean(vis && !vis.promoBlocked && !vis.isGold && !vis.isMaxBadge && vis.visStars >= 1);
+  const useMaxStar = Boolean(vis && (vis.isGold || vis.isMaxBadge));
+  const bpReq = (bp && bp.req != null) ? Number(bp.req) : null;
+
+  const hits = [];
+  for (const c of RAW_DATA.cars) {
+    const sp = spCars[c.id];
+    if (!sp || !sp.r) continue;
+    const ms = getMaxStars(c);
+    let starsToCheck;
+    if (useMaxStar) starsToCheck = [ms];
+    else if (useExactStar) {
+      if (vis.visStars > ms) continue;
+      starsToCheck = [vis.visStars];
+    } else {
+      starsToCheck = Object.keys(sp.r).map(Number).filter(s => s >= 1 && s <= ms && !(bpReq != null && s === ms));
+    }
+    let bestHit = null;
+    for (const st of starsToCheck) {
+      const targetRk = sp.r[String(st)];
+      if (targetRk == null) continue;
+      const d = Math.abs(Number(targetRk) - rkMax);
+      if (d > 8) continue;
+      let bpHit = false;
+      if (bpReq != null && sp.b && sp.b[String(st)] != null) {
+        if (Number(sp.b[String(st)]) !== bpReq) continue; // 图纸分母矛盾直接排除
+        bpHit = true;
+      }
+      if (!bestHit || d < bestHit.d || (d === bestHit.d && bpHit && !bestHit.bpHit)) {
+        bestHit = { st, d, bpHit };
+      }
+    }
+    if (!bestHit) continue;
+    // 计算局部 OCR 佐证（如 "en 50" 中的 "50" 命中 Ferrari J50）
+    let ocrSupport = false;
+    let ocrBonus = 0;
+    const entry = idxById.get(c.id);
+    if (entry && qNorm.length >= 2) {
+      for (const k of entry.keys) {
+        if ((qNorm.length >= 3 && (k.includes(qNorm) || qNorm.includes(k))) || iosSeqSim(qNorm, k) >= 0.42) {
+          ocrSupport = true; ocrBonus = Math.max(ocrBonus, 0.14);
+        }
+      }
+      for (const fk of entry.fkeys) {
+        if (iosSeqSim(qFuzzy, fk) >= 0.44) {
+          ocrSupport = true; ocrBonus = Math.max(ocrBonus, 0.12);
+        }
+      }
+      for (const dig of digitsInOcr) {
+        if (entry.keys.some(k => k.includes(dig))) {
+          ocrSupport = true; ocrBonus = Math.max(ocrBonus, 0.15);
+        }
+      }
+    }
+    const baseScore = Math.max(0.56, 0.84 - bestHit.d * 0.025 + (bestHit.bpHit ? 0.12 : 0) + ocrBonus);
+    hits.push({ car: c, score: Math.min(0.96, baseScore), d: bestHit.d, st: bestHit.st, bpHit: bestHit.bpHit, ocrSupport });
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => (b.score - a.score) || (a.d - b.d) || (b.car.rank - a.car.rank));
+  const top1 = hits[0];
+  const top2 = hits[1] || null;
+
+  // 严格自动确车门槛：全库唯一命中（或分差极悬殊 / 精确分+精确图纸双命中碾压无图纸候选）且具备 图纸吻合 / 局部OCR佐证 / 原候选命中 之一
+  const inPrevCands = Boolean(currentBest && currentBest.candidates && currentBest.candidates.some(x => x.car && x.car.id === top1.car.id));
+  const strictlyUnique = (hits.length === 1 && top1.d <= 5)
+    || (top1.d === 0 && top1.bpHit && (!top2 || top2.d >= 4))
+    || (top1.d <= 2 && (!top2 || top2.d >= 8));
+  const corroborated = Boolean(top1.bpHit || top1.ocrSupport || inPrevCands);
+  if (strictlyUnique && corroborated) {
+    const why = top1.bpHit ? "星级改满分+图纸分母唯一命中" : (top1.ocrSupport ? "星级改满分+局部车名唯一命中" : "星级改满分+候选唯一命中");
+    return {
+      car: top1.car,
+      suggestedCar: top1.car,
+      conf: Math.max(0.89, Math.round(top1.score * 1000) / 1000),
+      ambiguous: false,
+      gap: top2 ? Math.round((top1.score - top2.score) * 1000) / 1000 : 1.0,
+      candidates: hits.slice(0, 6).map(h => ({ car: h.car, score: h.score })),
+      reason: why,
+    };
+  }
+  // 多候选或缺少第二佐证：绝不盲猜自动勾选，但把精确反查出的 1~6 个候选置顶供 1 秒确认（不再被折叠当垃圾帧！）
+  if (hits.length <= 6) {
+    return {
+      car: null,
+      suggestedCar: top1.car,
+      conf: Math.min(0.58, Math.round(top1.score * 1000) / 1000),
+      ambiguous: true,
+      gap: top2 ? Math.round((top1.score - top2.score) * 1000) / 1000 : 0.20,
+      candidates: hits.slice(0, 6).map(h => ({ car: h.car, score: h.score })),
+      reason: `按 ${useExactStar ? vis.visStars + "★ " : ""}性能分 ${rkMax} 反查到 ${hits.length} 辆候选车（请一键确认）`,
+    };
+  }
+  return null;
+}
+
 function iosIsLowQualityUnmatched(u) {
   if (!u || u.car) return false;
   // 有明确重名/多候选歧义的卡不能折叠，必须保留在主「需确认」列表
@@ -6096,6 +6202,15 @@ function iosPruneUnmatchedAgainstMatched(unmatchedList, byCarMap) {
       // 若模糊帧的建议车型已被高置信度收入 byCar 且性能分兼容，直接去重
       if (u.suggestedCar && matchedIds.has(u.suggestedCar.id) && m.car && m.car.id === u.suggestedCar.id) {
         if (u.starMaxRank == null || m.starMaxRank == null || Math.abs(u.starMaxRank - m.starMaxRank) <= 25) {
+          covered = true;
+          break;
+        }
+      }
+      // 若反查候选列表仅 1~3 辆且其中某辆已在 byCar 中并星级+性能分高度一致，说明这是已确认车的模糊重帧，直接去重
+      if (u.candidates && u.candidates.length >= 1 && u.candidates.length <= 3 && m.car && u.candidates.some(x => x.car && x.car.id === m.car.id)) {
+        const stOk = (u.stars == null || m.stars == null || u.stars === m.stars);
+        const rkOk = (u.starMaxRank != null && m.starMaxRank != null && Math.abs(u.starMaxRank - m.starMaxRank) <= 8);
+        if (stOk && rkOk && u.owned === m.owned) {
           covered = true;
           break;
         }
@@ -6231,6 +6346,17 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
   // 同帧多卡列序夹逼消歧（用左右高置信度邻居把糊字/超长三行名/乐高缩小至局部候选窗口）
   if (!iosScanState.aborted && slotEntries.length >= 3) {
     iosBracketResolveFrameSlots(slotEntries);
+  }
+  // 夹逼后仍未确车但读到有效性能分的卡：按全库 353 车逐星精确表反查捞车（或置顶精确候选，避免真车被误折叠）
+  for (const s of slotEntries) {
+    if (!s.bestMatch || !s.bestMatch.car || s.bestMatch.ambiguous || s.bestMatch.conf < 0.85) {
+      const mSpec = iosMatchByStarRankSpec(s.vis, s.rk, s.bp, s.rawName, s.bestMatch);
+      if (mSpec) {
+        if (mSpec.car || !s.bestMatch || !s.bestMatch.car) {
+          s.bestMatch = mSpec;
+        }
+      }
+    }
   }
   // 单卡孤立帧仅凭满改分且无任何 OCR 佐证时降为待核对，避免单数字误读无邻居校验直接勾选
   if (slotEntries.length === 1 && slotEntries[0].bestMatch && slotEntries[0].bestMatch.exactRankOnly) {
