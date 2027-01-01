@@ -5135,8 +5135,20 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
     ? Boolean(vis.isGold || vis.isMaxBadge || vis.whiteRatio >= 0.14 || (coloredBg >= 0.20 && vis.whiteRatio >= 0.07) || (!vis.isKeyLocked && !vis.promoBlocked && vis.visStars >= 1 && vis.keyRatio < 0.045))
     : (vis.isKeyLocked ? vis.keyRatio >= 0.055 : (vis.whiteRatio < 0.06));
   const exactMaxConfirmed = Boolean(bestCar && !ambiguous && !rankContradiction && bestConf >= 0.72 && (vis.isGold || vis.isMaxBadge) && rk && rk.max != null && bestCar.rank > 0 && Math.abs(rk.max - bestCar.rank) <= 6);
+  const spCarEval = (bestCar && RAW_DATA.star_specs && RAW_DATA.star_specs.cars && RAW_DATA.star_specs.cars[bestCar.id]) || null;
+  let exactStarSpecConfirmed = false;
+  if (bestCar && !ambiguous && !rankContradiction && bestConf >= 0.65 && rk && rk.max != null && spCarEval && spCarEval.r) {
+    for (const [stS, rkVal] of Object.entries(spCarEval.r)) {
+      if (Math.abs(Number(rkVal) - rk.max) <= 5) {
+        const stNum = Number(stS);
+        const starAgree = (!vis.promoBlocked && vis.visStars === stNum) || vis.isGold || vis.isMaxBadge;
+        const bpAgree = Boolean(bp && bp.req != null && spCarEval.b && spCarEval.b[stS] != null && Number(spCarEval.b[stS]) === bp.req);
+        if (starAgree || bpAgree) { exactStarSpecConfirmed = true; break; }
+      }
+    }
+  }
   const fieldConf = {
-    car: bestCar ? (rankContradiction ? "low" : ((bestConf >= 0.85 || exactMaxConfirmed) && !ambiguous ? "high" : "medium")) : (ambiguous ? "ambiguous" : "none"),
+    car: bestCar ? (rankContradiction ? "low" : ((bestConf >= 0.85 || exactMaxConfirmed || exactStarSpecConfirmed) && !ambiguous ? "high" : "medium")) : (ambiguous ? "ambiguous" : "none"),
     ownership: ownHigh ? "high" : "low",
     stars: "unknown",
     bp: (bp && bp.req != null && bp.cur != null && bp.cur <= bp.req) ? "high" : "none",
@@ -5998,6 +6010,9 @@ function iosIsLowQualityUnmatched(u) {
   if (u.starMaxRank == null && u.bpReq == null) return true;
   if (qLen < 2 && !u.suggestedCar) return true;
   if (qLen < 3 && !u.suggestedCar && u.starMaxRank == null) return true;
+  // Tesseract 对微信压缩模糊帧常吐出无意义乱码（如 "s3ii5Si€iN"），若全库 353 车均无有效候选则自动折叠
+  const topCandScore = (u.candidates && u.candidates.length && u.candidates[0].score) ? u.candidates[0].score : 0;
+  if (!u.suggestedCar && topCandScore < 0.48) return true;
   return false;
 }
 
