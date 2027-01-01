@@ -4859,6 +4859,11 @@ function iosBuildCarMatchIndex() {
     "Ford Mustang RTR spec 5 10th": ["Mustang RTR Spec 5", "Mustang RTR 10th"],
     "Mercedes-Benz Mercedes-AMG GT Black Series": ["Mercedes-AMG GT Black Series", "AMG GT Black Series", "GT Black Series"],
     "Chevrolet Corvette Grand Sport Halloween": ["Corvette Grand Sport Halloween", "Grand Sport Halloween"],
+    "Chevrolet Corvette Grand Sport": ["Corvette Grand Sport"],
+    "Chevrolet Corvette C7.R": ["Corvette C7.R", "C7.R", "C7R"],
+    "Chevrolet Corvette ZR1": ["Corvette ZR1", "ZR1"],
+    "Chevrolet Corvette Stingray": ["Corvette Stingray"],
+    "LEGO Technic Ferrari XX K": ["Ferrari XX K", "LEGO Ferrari FXX K", "LEGO Ferrari XX K"],
     "Automobili Pininfarina Battista Nino Farina": ["Pininfarina Battista Nino Farina", "Battista Nino Farina"],
   };
   iosScanState.carMatchIndex = RAW_DATA.cars.map(c => {
@@ -4946,6 +4951,11 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
         else if (Math.abs(starMaxRank - entry.car.rank) <= 6) {
           sc += brandHit ? 0.16 : 0.08;
           if (brandHit && q.length >= 4) sc = Math.max(sc, 0.89);
+        } else if (sBest >= 0.60 && q.length >= 3) {
+          const spEntry = RAW_DATA.star_specs && RAW_DATA.star_specs.cars && RAW_DATA.star_specs.cars[entry.car.id];
+          if (spEntry && spEntry.r && Object.values(spEntry.r).some(v => Math.abs(Number(v) - starMaxRank) <= 4)) {
+            sc += 0.10;
+          }
         }
       }
     }
@@ -4961,7 +4971,14 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax) {
   const top2 = scored[1] || null;
   const gap = top2 ? (top1.score - top2.score) : 1.0;
   const closeCands = scored.filter(x => x.score >= top1.score - 0.08).slice(0, 8);
-  const rankExactResolved = Boolean(starMaxRank && top1.car.rank > 0 && Math.abs(starMaxRank - top1.car.rank) <= 8 && gap >= 0.10 && top1.score >= 0.90);
+  const top1Sp = RAW_DATA.star_specs && RAW_DATA.star_specs.cars && RAW_DATA.star_specs.cars[top1.car.id];
+  const top1ExactRankHit = Boolean(
+    starMaxRank && top1.car.rank > 0 && (
+      Math.abs(starMaxRank - top1.car.rank) <= 8 ||
+      (top1Sp && top1Sp.r && Object.values(top1Sp.r).some(v => Math.abs(Number(v) - starMaxRank) <= 5))
+    )
+  );
+  const rankExactResolved = Boolean(top1ExactRankHit && gap >= 0.12 && top1.score >= 0.80);
   const exactBeatsNonExact = Boolean(top1.isExactKey && (!top2 || !top2.isExactKey) && gap >= 0.05);
   const shortAmbig = q.length <= 3 && !rankExactResolved && (!top1.isExactKey || gap < 0.12);
   const ambiguous = (closeCands.length >= 2 && gap < 0.08 && !exactBeatsNonExact) || shortAmbig;
@@ -6758,7 +6775,7 @@ function renderIosScanResults() {
     else if (it.needsReview) badge = `<span class="ios-badge ios-badge-warn">⚠️ 需确认</span>`;
     else badge = `<span class="ios-badge ios-badge-ok">✅ 高置信度</span>`;
 
-    // 为未匹配、歧义或待核对项提供下拉选车（优先展示匹配候选集，其次按性能分合理范围排序）
+    // 为未匹配、歧义或待核对项提供下拉选车（候选区与全库兜底区明确分组，全库按与实读性能分最接近排序）
     let carSelectHtml = "";
     if (!it.car || it.needsReview || it.ambiguous) {
       const candIds = new Set((it.candidates || []).map(x => x.car.id));
@@ -6766,19 +6783,25 @@ function renderIosScanResults() {
       const restCars = sortedCars.filter(c => !candIds.has(c.id));
       const restSorted = it.starMaxRank
         ? restCars.sort((a, b) => {
-            const aOk = (it.starMaxRank <= a.rank + 35 && it.starMaxRank >= a.rank * 0.50) ? 0 : 1;
-            const bOk = (it.starMaxRank <= b.rank + 35 && it.starMaxRank >= b.rank * 0.50) ? 0 : 1;
-            if (aOk !== bOk) return aOk - bOk;
-            return b.rank - a.rank;
+            const aFit = (a.rank >= it.starMaxRank - 35 && a.rank <= it.starMaxRank * 1.9) ? 0 : 1;
+            const bFit = (b.rank >= it.starMaxRank - 35 && b.rank <= it.starMaxRank * 1.9) ? 0 : 1;
+            if (aFit !== bFit) return aFit - bFit;
+            return Math.abs(a.rank - it.starMaxRank) - Math.abs(b.rank - it.starMaxRank);
           })
         : restCars;
       const optList = [`<option value="">-- 请选择/确认车型 --</option>`];
-      for (const c of topCands) {
-        optList.push(`<option value="${esc(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>⭐ 候选 [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · 满改${c.rank}</option>`);
+      if (topCands.length) {
+        optList.push(`<optgroup label="⭐ 系统推荐候选（共 ${topCands.length} 辆）">`);
+        for (const c of topCands) {
+          optList.push(`<option value="${esc(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>⭐ 候选 [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · 满改${c.rank}</option>`);
+        }
+        optList.push(`</optgroup>`);
       }
+      optList.push(`<optgroup label="—— 全部车型兜底（${it.starMaxRank ? `按接近 ${it.starMaxRank} 分排序` : "按满改分排序"}）——">`);
       for (const c of restSorted) {
         optList.push(`<option value="${esc(c.id)}" ${it.car && it.car.id === c.id ? "selected" : ""}>[${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · 满改${c.rank}</option>`);
       }
+      optList.push(`</optgroup>`);
       carSelectHtml = `<select class="ios-car-sel" data-ios-car="${esc(it.uid)}">${optList.join("")}</select>`;
     }
 
