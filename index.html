@@ -6309,7 +6309,20 @@ function iosCheckMatchedMergeConflict(prevM, cand) {
   if (prevM.bpReq != null && cand.bpReq != null && prevM.bpReq !== cand.bpReq) {
     return { conflicted: true, reasonCode: "matched_bp_conflict", reasonText: `图纸分母冲突 (/${prevM.bpReq} vs /${cand.bpReq})` };
   }
-  if (iosNamesConflict(cand.rawName, prevM.rawName, prevM.car)) {
+  // 同车两帧可能一帧读到品牌行("AUTOMOBILI PININFARINA LL")、另一帧读到短/模糊型号行("BSS" / "SIXTEEN II")：
+  // 仅当某帧 OCR 清晰指向全库另一辆不同车(pureName>=0.85)，或两帧长车名(>=6)均与当前车名无词级重合且互斥时，才判为真 OCR 冲突
+  const ocrPointsToOtherCar = (raw, car) => {
+    const q = iosReadableOcrKey(raw);
+    if (!car || q.length < 4) return false;
+    const pm = iosMatchCarName(raw, "", null, false);
+    return Boolean(pm && pm.car && pm.car.id !== car.id && pm.conf >= 0.85);
+  };
+  if (ocrPointsToOtherCar(cand.rawName, prevM.car) || ocrPointsToOtherCar(prevM.rawName, prevM.car)) {
+    return { conflicted: true, reasonCode: "matched_ocr_conflict", reasonText: `OCR 车名冲突 (${prevM.rawName} vs ${cand.rawName})` };
+  }
+  const qPrev = iosReadableOcrKey(prevM.rawName);
+  const qCand = iosReadableOcrKey(cand.rawName);
+  if (qPrev.length >= 6 && qCand.length >= 6 && iosNamesConflict(cand.rawName, prevM.rawName, prevM.car) && iosNamesConflict(prevM.rawName, cand.rawName, prevM.car)) {
     return { conflicted: true, reasonCode: "matched_ocr_conflict", reasonText: `OCR 车名冲突 (${prevM.rawName} vs ${cand.rawName})` };
   }
   const mad = iosArtFpMad(prevM._artFp, cand._artFp);

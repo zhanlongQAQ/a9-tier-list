@@ -559,6 +559,18 @@ function report(id, title, input, expected, actual, ok, ms) {
         const shimRun = await runScenario(shimmerFrames, false);
         const develRec = shimRun.byCar.get(devel.id);
 
+        // E) Same-car brand-line vs blurry model-line OCR jitter (B95: "AUTOMOBILI PININFARINA LL" vs "BSS") MUST NOT false-conflict,
+        //    whereas true different-car OCR ("APEX AP-0" vs "ASTON MARTIN DBS 770 ULTIMATE") MUST trigger matched_ocr_conflict!
+        const b95 = cars.find(c => c.en === "Automobili Pininfarina B95");
+        const b95NoConflict = !iosCheckMatchedMergeConflict(
+          { car: b95, owned: true, isGold: false, isMaxBadge: true, isKeyLocked: false, promoBlocked: false, stars: 6, starMaxRank: 4606, bpReq: null, rawName: "AUTOMOBILI PININFARINA LL", _artFp: tex1A },
+          { car: b95, owned: true, isGold: false, isMaxBadge: true, isKeyLocked: false, promoBlocked: false, stars: 6, starMaxRank: 4606, bpReq: null, rawName: "BSS", _artFp: tex2A }
+        ).conflicted;
+        const realOcrConflict = iosCheckMatchedMergeConflict(
+          { car: apex, owned: true, isGold: true, isMaxBadge: true, isKeyLocked: false, promoBlocked: false, stars: 5, starMaxRank: 3922, bpReq: null, rawName: "APEX AP-0", _artFp: tex1A },
+          { car: apex, owned: true, isGold: true, isMaxBadge: true, isKeyLocked: false, promoBlocked: false, stars: 5, starMaxRank: 3922, bpReq: null, rawName: "ASTON MARTIN DBS 770 ULTIMATE", _artFp: tex2A }
+        ).conflicted;
+
         return {
           diffOnIds: diffOn.byCarIds.length, diffOnHasBoth: diffOn.byCarIds.includes(apex.id) && diffOn.byCarIds.includes(dbs.id), diffOnCacheHits: diffOn.counters.cacheHits, diffOnOcrCalls: diffOn.counters.ocrCalls,
           diffOffHasBoth: diffOff.byCarIds.includes(apex.id) && diffOff.byCarIds.includes(dbs.id), diffOffOcrCalls: diffOff.counters.ocrCalls,
@@ -569,6 +581,8 @@ function report(id, title, input, expected, actual, ok, ms) {
           confKeptUnm: confRun.keptUnm.length,
           confBoundedMergeDupes: confRun.mergeDupes.length,
           shimNoFalseConflict: shimRun.counters.matchedConflicts === 0 && Boolean(develRec && develRec.checked && !develRec.needsReview),
+          b95NoConflict,
+          realOcrConflict,
         };
       } finally {
         iosDetectCardBoxes = origDetect; iosCropRGBA = origCrop; iosAnalyzeCardVisuals = origVis;
@@ -583,7 +597,7 @@ function report(id, title, input, expected, actual, ok, ms) {
       && res.sameOnIds === 1 && res.sameOnCacheHits === 2 && res.sameOnOcrCalls === 1
       && res.sameOffIds === 1 && res.sameOffCacheHits === 0 && res.sameOffOcrCalls === 3
       && res.confCount === 2 && res.aeonUnchecked === true && res.confKeptUnm === 1 && res.confBoundedMergeDupes === 1
-      && res.shimNoFalseConflict === true;
+      && res.shimNoFalseConflict === true && res.b95NoConflict === true && res.realOcrConflict === true;
     report(
       "SYN-6", "实际 iosProcessFrameRGBA 路径：Cache ON/OFF 对照 + 撞分异车连续帧 + 唯一车真重复提速 + matched→matched 冲突保留与防无限重复",
       "A) Apex+DBS 3922连续帧(ON/OFF)；B) 孤立唯一分车Devel Sixteen(5254) 3连续帧(ON/OFF)；C) Aeon E同ID冲突帧(4★vs2★)连续出现2次",
