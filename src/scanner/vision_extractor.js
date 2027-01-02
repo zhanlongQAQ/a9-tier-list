@@ -1,11 +1,14 @@
 // [Layer: Scanner L2 - Vision & Evidence Extraction] Card grid detection, HSV visuals, digit CC OCR, name canvas prep, fingerprints
 // ---------------- iOS SCREENSHOT & SCREEN-RECORDING SCANNER ----------------
 const iosScanState = {
-  items: [], // { uid, id, car, candidates, ambiguous, rawName, matchConf, owned, isKeyLocked, promoBlocked, stars, ms, starSource, starNote, fieldConf, curRank, starMaxRank, bpCur, bpReq, checked, needsReview, thumb }
-  rawUnmatched: [], // 非破坏性保留原始未匹配观测与缩略图证据，去重仅派生视图
-  prunedDupes: [],  // 确证重复记录（可展开查看并一键恢复）
+  items: [], // { obsId, uid, id, sourceLabel, car, candidates, ambiguous, rawName, matchConf, owned, isKeyLocked, promoBlocked, stars, ms, starSource, starNote, fieldConf, curRank, starMaxRank, bpCur, bpReq, checked, needsReview, thumb }
+  rawUnmatched: [],        // 非破坏性保留原始未匹配观测与缩略图证据，去重仅派生视图
+  unmatchedMergeDupes: [], // 路径1：未匹配对未匹配确证重复归档（有界可恢复）
+  prunedDupes: [],         // 合并视图：路径1 + 路径2 全部确证重复记录（可展开核查并一键恢复）
+  overflowDupeCount: 0,    // 超出归档上限(200)的重复计数，保证账本总数精确且防内存膨胀
+  ledger: null,            // 统一账本计数 { totalObservations, matchedFrameMerges, confirmed, review, lowq, archivedDupes, overflowDupes }
   restoredUids: new Set(),
-  lowQExpanded: true,   // 默认展开低清/待确认，且重渲染保持用户展开/折叠状态
+  lowQExpanded: true,      // 默认展开低清/待确认，且重渲染保持用户展开/折叠状态
   dupesExpanded: false,
   gapExpanded: false,
   filter: "all",
@@ -14,6 +17,7 @@ const iosScanState = {
   abortListeners: new Set(),
   ocrWorker: null,
   ocrOffline: false,
+  disableOcrCache: false,  // 支持 Cache ON/OFF 对照验证与安全回退
   digitTmplsNorm: null,
   carMatchIndex: null,
   lastRunStats: null,
@@ -192,14 +196,81 @@ function iosDetectCardBoxes(rgba, W, H) {
   for (let x = bestPhase; x < W + bestPeriod; x += bestPeriod) gutters.push(x);
   const boxes = [];
   const halfG = gutterW / 2;
+  const colSample = [];
   for (const [b1, b2] of bands) {
+    const bh = b2 - b1;
+    const cy0 = b1 + Math.floor(bh * 0.12);
+    const cy1 = Math.max(cy0 + 1, b2 - Math.floor(bh * 0.12));
+    // 预计算本行每列 80 分位亮度：跨阶暗竖隔断（含极细白虚点）恒 < 38，真实暗底未拥有车卡因含性能分框/车身恒 > 50
+    const colP80 = new Float32Array(W);
+    for (let x = 0; x < W; x++) {
+      colSample.length = 0;
+      for (let y = cy0; y < cy1; y += 2) {
+        const o = (y * W + x) * 4;
+        colSample.push((rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3);
+      }
+      colSample.sort((a, b) => a - b);
+      colP80[x] = colSample[Math.min(colSample.length - 1, Math.floor(colSample.length * 0.80))] || 0;
+    }
+    const bandDarkFrac = (xA, xB) => {
+      const s = Math.max(0, xA), e = Math.min(W, xB);
+      if (e <= s) return 1;
+      let dk = 0;
+      for (let x = s; x < e; x++) if (colP80[x] < 38) dk++;
+      return dk / (e - s);
+    };
+    const bandBoxes = [];
     for (let i = 0; i < gutters.length - 1; i++) {
-      const cx1 = Math.round(gutters[i] + halfG);
-      const cx2 = Math.round(gutters[i + 1] - halfG);
+      let cx1 = Math.round(gutters[i] + halfG);
+      let cx2 = Math.round(gutters[i + 1] - halfG);
       const cw = cx2 - cx1;
-      if (cx1 >= 2 && cx2 <= W - 2 && cw >= Math.floor(estCardW * 0.88)) {
-        const cardImg = iosCropRGBA(rgba, W, H, cx1, b1, cx2, b2);
-        if (iosLooksLikeGarageCard(cardImg)) boxes.push([cx1, b1, cx2, b2]);
+      if (cx1 < 2 || cx2 > W - 2 || cw < Math.floor(estCardW * 0.88)) continue;
+
+      // 跨阶宽黑隔断（D|C|B|A|S|R）会打断全局固定周期导致左右偏移 ~15%：自动向亮边对齐或丢弃已出屏半卡
+      const edgeW = Math.max(8, Math.floor(cw * 0.20));
+      let lDk = bandDarkFrac(cx1, cx1 + edgeW);
+      let rDk = bandDarkFrac(cx2 - edgeW, cx2);
+      if (lDk >= 0.40 && rDk >= 0.40) continue;
+      if (lDk >= 0.40 && rDk < 0.25) {
+        const maxScan = Math.min(W - cw - 2, cx1 + Math.floor(cw * 0.30));
+        let found = -1;
+        for (let x = cx1; x <= maxScan; x++) {
+          if (x + 3 < W && colP80[x] >= 44 && colP80[x + 1] >= 44 && colP80[x + 2] >= 44 && colP80[x + 3] >= 44) {
+            found = x; break;
+          }
+        }
+        if (found < 0 || found + cw > W - 2) continue;
+        cx1 = found;
+        cx2 = found + cw;
+        lDk = bandDarkFrac(cx1, cx1 + edgeW);
+        rDk = bandDarkFrac(cx2 - edgeW, cx2);
+        if (lDk >= 0.30 || rDk >= 0.30) continue;
+      } else if (rDk >= 0.40 && lDk < 0.25) {
+        const minScan = Math.max(cw + 2, cx2 - Math.floor(cw * 0.30));
+        let found = -1;
+        for (let x = cx2 - 1; x >= minScan; x--) {
+          if (x - 3 >= 0 && colP80[x] >= 44 && colP80[x - 1] >= 44 && colP80[x - 2] >= 44 && colP80[x - 3] >= 44) {
+            found = x + 1; break;
+          }
+        }
+        if (found < 0 || found - cw < 2) continue;
+        cx2 = found;
+        cx1 = found - cw;
+        lDk = bandDarkFrac(cx1, cx1 + edgeW);
+        rDk = bandDarkFrac(cx2 - edgeW, cx2);
+        if (lDk >= 0.30 || rDk >= 0.30) continue;
+      }
+
+      const dupOverlap = bandBoxes.some(pb => {
+        const ov = Math.min(pb[2], cx2) - Math.max(pb[0], cx1);
+        return ov > cw * 0.50;
+      });
+      if (dupOverlap) continue;
+      const cardImg = iosCropRGBA(rgba, W, H, cx1, b1, cx2, b2);
+      if (iosLooksLikeGarageCard(cardImg)) {
+        const b = [cx1, b1, cx2, b2];
+        bandBoxes.push(b);
+        boxes.push(b);
       }
     }
   }
@@ -271,7 +342,7 @@ function iosAnalyzeCardVisuals(cardImg) {
   const redRatio = redCnt / Math.max(1, bgTot);
   const goldRatio = goldCnt / Math.max(1, bgTot);
 
-  // 2) 右下角「最高」标区：金车为纯白大三角(brWh>=0.25)，满星非金车为亮黄「最高」标(brYel>=0.13)
+  // 2) 右下角「最高」标区 + 顶右/中右纯背景金底联合校验（同时兼容车库白角标版与无白角标/燃料条/促销遮挡金车）
   const brx0 = Math.floor(w * 0.72), brx1 = Math.floor(w * 0.96);
   const bry0 = Math.floor(h * 0.82), bry1 = Math.floor(h * 0.95);
   let brYelCnt = 0, brWhCnt = 0, brTot = 0;
@@ -287,13 +358,40 @@ function iosAnalyzeCardVisuals(cardImg) {
   const brYel = brYelCnt / Math.max(1, brTot);
   const brWh = brWhCnt / Math.max(1, brTot);
 
-  const isGold = goldRatio >= 0.20 && brWh >= 0.25;
+  // 顶右纯背景条(x=0.32..0.64, y=0.03..0.18，不被星级/促销横幅/车身遮挡) + 车身右侧背景条(x=0.54..0.65, y=0.18..0.85)
+  let topGoldCnt = 0, topBlueCnt = 0, topRedCnt = 0, topTot = 0;
+  for (let y = Math.floor(h * 0.03); y < Math.floor(h * 0.18); y++) {
+    for (let x = Math.floor(w * 0.32); x < Math.floor(w * 0.64); x++) {
+      const o = (y * w + x) * 4;
+      const [hh, ss, vv] = iosRgbToHsv(data[o], data[o + 1], data[o + 2]);
+      if (hh >= 26 && hh <= 58 && ss >= 0.48 && vv >= 0.52) topGoldCnt++;
+      if (hh >= 190 && hh <= 235 && ss >= 0.38 && vv >= 0.32) topBlueCnt++;
+      if ((hh >= 345 || hh <= 14) && ss >= 0.45 && vv >= 0.38) topRedCnt++;
+      topTot++;
+    }
+  }
+  let midGoldCnt = 0, midTot = 0;
+  for (let y = Math.floor(h * 0.18); y < Math.floor(h * 0.85); y++) {
+    for (let x = Math.floor(w * 0.54); x < Math.floor(w * 0.65); x++) {
+      const o = (y * w + x) * 4;
+      const [hh, ss, vv] = iosRgbToHsv(data[o], data[o + 1], data[o + 2]);
+      if (hh >= 26 && hh <= 58 && ss >= 0.48 && vv >= 0.52) midGoldCnt++;
+      midTot++;
+    }
+  }
+  const topGoldRatio = topGoldCnt / Math.max(1, topTot);
+  const topBlueRatio = topBlueCnt / Math.max(1, topTot);
+  const topRedRatio = topRedCnt / Math.max(1, topTot);
+  const midGoldRatio = midGoldCnt / Math.max(1, midTot);
+
+  const isGoldBackdrop = goldRatio >= 0.20 && topGoldRatio >= 0.35 && midGoldRatio >= 0.18 && topBlueRatio < 0.06 && topRedRatio < 0.06 && brYel < 0.10;
+  const isGold = (goldRatio >= 0.20 && brWh >= 0.25) || isGoldBackdrop;
   const isMaxBadge = !isGold && brYel >= 0.13;
   const coloredBg = Math.max(blueRatio, redRatio, goldRatio);
 
-  // 3) 6 槽位黄星精准计数（兼容亮黄星与压暗缺钥匙星）
+  // 3) 6 槽位黄星精准计数（金车亮金底本身落在黄星色域内，已确证金车时跳过防把 3★~5★ 金车误读成 6★）
   let visStars = 0;
-  {
+  if (!isGold) {
     const sy0 = Math.floor(h * 0.03), sy1 = Math.floor(h * 0.15);
     const slotStart = 0.022, slotPitch = 0.0405, slotW = 0.036;
     const minPx = Math.max(6, Math.round((sy1 - sy0) * (w * slotW) * 0.065));
@@ -369,7 +467,7 @@ function iosAnalyzeCardVisuals(cardImg) {
     owned = true;
   }
 
-  return { owned, isGold, isMaxBadge, isKeyLocked, promoBlocked, visStars, whiteRatio, blueRatio, redRatio, goldRatio, coloredBg, keyRatio };
+  return { owned, isGold, isMaxBadge, isKeyLocked, promoBlocked, visStars, whiteRatio, blueRatio, redRatio, goldRatio, topGoldRatio, midGoldRatio, coloredBg, keyRatio };
 }
 
 function iosGetDigitTemplates() {
@@ -509,15 +607,20 @@ function iosReadRankFromRGBA(cardImg, isGoldHint) {
     H[i] = hh; S[i] = ss; V[i] = vv;
   }
   const midVals = [], midSats = [];
+  let midGoldPx = 0, midTotPx = 0;
   for (let y = Math.floor(ih * 0.30); y < Math.floor(ih * 0.75); y++) {
     for (let x = Math.floor(iw * 0.10); x < Math.floor(iw * 0.85); x++) {
-      midVals.push(V[y * iw + x]);
-      midSats.push(S[y * iw + x]);
+      const idx = y * iw + x;
+      midVals.push(V[idx]);
+      midSats.push(S[idx]);
+      if (H[idx] >= 24 && H[idx] <= 62 && S[idx] >= 0.42 && V[idx] >= 0.48) midGoldPx++;
+      midTotPx++;
     }
   }
   const medV = iosPercentile(midVals, 50), medS = iosPercentile(midSats, 50);
-  // 金车专用分支：金车性能分是「高饱和金褐底 + 纯白单数字（如 1,381 / 3,433）」
-  const looksGoldBox = Boolean(isGoldHint) || (medS >= 0.45 && medV >= 0.52);
+  const midGoldFrac = midGoldPx / Math.max(1, midTotPx);
+  // 金车专用分支：必须明确是金车（或未传 hint 时色相确为金黄 H∈[24°,62°]），严禁误伤高饱和蓝卡/红卡导致吞掉 "/上限分"！
+  const looksGoldBox = isGoldHint === true || (isGoldHint === undefined && midGoldFrac >= 0.42 && medS >= 0.45 && medV >= 0.52);
   if (looksGoldBox) {
     const gCr = iosCropRGBA(data, w, h, Math.floor(w * 0.055), Math.floor(h * 0.148), Math.floor(w * 0.285), Math.floor(h * 0.318));
     const gUp = iosResizeRGBA(gCr, gCr.width * 3, gCr.height * 3);
@@ -537,10 +640,12 @@ function iosReadRankFromRGBA(cardImg, isGoldHint) {
     }
     gg = iosRemoveBorderCC(gg, giw, gih, 165);
     const gRaw = iosDecodeGrayDigits(gg, giw, gih, 155, false, 0.56);
-    const gm1 = gRaw.match(/(\d{4})/);
-    if (gm1) {
-      const v = parseInt(gm1[1], 10);
-      if (v >= 900 && v <= 6500) return { cur: v, max: v, raw: gRaw };
+    if (!gRaw.includes("/")) {
+      const gm1 = gRaw.match(/(\d{4})/);
+      if (gm1) {
+        const v = parseInt(gm1[1], 10);
+        if (v >= 900 && v <= 6500) return { cur: v, max: v, raw: gRaw };
+      }
     }
   }
   let g, gw = iw, gh = ih;

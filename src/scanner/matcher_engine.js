@@ -22,6 +22,7 @@ function iosBuildCarMatchIndex() {
     "LEGO Technic Ferrari FXX K": ["Ferrari XX K", "Ferrari FXX K", "LEGO Ferrari FXX K", "LEGO Ferrari XX K"],
     "LEGO Technic Ferrari XX K": ["Ferrari XX K", "Ferrari FXX K", "LEGO Ferrari FXX K", "LEGO Ferrari XX K"],
     "Automobili Pininfarina Battista Nino Farina": ["Pininfarina Battista Nino Farina", "Battista Nino Farina"],
+    "Praga RI": ["Praga R1", "R1"],
   };
   // 禁止剥离前缀后生成“裸品牌名”作为独立车型键（例如 LEGO Technic Aston Martin 不得生成裸键 "astonmartin"，否则会撞毁 Aston Martin DBS 770 Ultimate 等同品牌车）
   const bareBrandKeys = new Set([
@@ -113,8 +114,10 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax, ev) {
     if (starMaxRank && entry.car.rank > 0) {
       if (isExactMax) {
         const diff = Math.abs(starMaxRank - entry.car.rank);
-        if (diff > 35) sc -= 0.75;
-        else if (diff <= 8) {
+        if (diff > 35) {
+          // 若 OCR 精确命中全车名（如 CENTENARIO），性能分差 <=120 时降为待核对而非重罚清空，防止被错误性能分反查劫持成异车！
+          sc -= (isExactKey && sBest >= 0.95 && diff <= 120) ? 0.18 : 0.75;
+        } else if (diff <= 8) {
           sc += 0.14;
           // 品牌 + 满改分精确吻合（全库 349/353 唯一；上限 0.90 避免干扰 1.00 精确全名匹配）
           if (brandHit) sc = Math.max(sc, 0.90);
@@ -171,6 +174,9 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax, ev) {
 
   if (ambiguous) {
     const capped = Math.round(Math.min(0.59, Math.max(0.30, top1.score - 0.35)) * 1000) / 1000;
+    const ambigReason = closeCands.length >= 2
+      ? `候选存在歧义（${closeCands.map(x => x.car.en).slice(0, 3).join(" / ")}，分差 ${gap.toFixed(2)}），需人工确认`
+      : `短车名置信度不足（${top1.car.en}），需人工确认`;
     return {
       car: null,
       suggestedCar: top1.car,
@@ -178,7 +184,7 @@ function iosMatchCarName(ocrText, ocrCls, starMaxRank, isExactMax, ev) {
       ambiguous: true,
       gap: Math.round(gap * 1000) / 1000,
       candidates: scored.slice(0, 8),
-      reason: `候选存在歧义（${closeCands.map(x => x.car.en).slice(0, 3).join(" / ")}，分差 ${gap.toFixed(2)}），需人工确认`,
+      reason: ambigReason,
     };
   }
   return {
@@ -371,7 +377,7 @@ function iosEvaluateCardObservation(carMatch, vis, rk, bp, rawName, thumb) {
     if (vis.isGold) {
       stars = ms;
       starSource = "gold_badge_exact";
-      starNote = `👑 金车卡底 + 白色「最高」角标 → 满改金车 ${ms}★`;
+      starNote = `👑 金车卡底 → 满改金车 ${ms}★`;
       fieldConf.stars = "high";
     } else if (vis.isMaxBadge) {
       stars = ms;
@@ -859,9 +865,15 @@ function iosMatchByExactMaxRank(rkMax, ocrText, currentBest) {
   const near = RAW_DATA.cars.filter(c => Math.abs(Number(c.rank) - rkMax) <= 4);
   if (near.length !== 1) return null;
   const cand = exact[0];
-  if (currentBest && currentBest.car && currentBest.car.id !== cand.id && currentBest.conf >= 0.88) return null;
-  // 若有可读 OCR 文本，检查是否与该车大致兼容或为短/模糊文本
-  const qLen = iosNormKey(ocrText || "").length;
+  if (currentBest && currentBest.car && currentBest.car.id !== cand.id && currentBest.conf >= 0.80) return null;
+  // 严格校验可读 OCR 车名：若 OCR 清晰指向另一辆车（如 CENTENARIO ≠ McLaren 765LT），严禁凭误读性能分劫持改车！
+  const qClean = iosReadableOcrKey(ocrText);
+  if (qClean.length >= 4 && iosNamesConflict(ocrText, "", cand)) return null;
+  if (qClean.length >= 3) {
+    const pureName = iosMatchCarName(ocrText, "", null, false);
+    if (pureName.car && pureName.car.id !== cand.id && pureName.conf >= 0.85) return null;
+  }
+  const qLen = qClean.length;
   return {
     car: cand,
     suggestedCar: cand,
@@ -947,13 +959,17 @@ function iosMatchByStarRankSpec(vis, rk, bp, ocrText, currentBest) {
   const top1 = hits[0];
   const top2 = hits[1] || null;
 
-  // 严格自动确车门槛：全库唯一命中（或分差极悬殊 / 精确分+精确图纸双命中碾压无图纸候选）且具备 图纸吻合 / 局部OCR佐证 / 原候选命中 之一
+  // 严格自动确车门槛：全库唯一命中（或分差极悬殊 / 精确分+精确图纸双命中碾压无图纸候选）且具备 图纸吻合 / 局部OCR佐证 / 原候选命中 之一，且严禁与清晰可读 OCR 车名矛盾
   const inPrevCands = Boolean(currentBest && currentBest.candidates && currentBest.candidates.some(x => x.car && x.car.id === top1.car.id));
   const strictlyUnique = (hits.length === 1 && top1.d <= 5)
     || (top1.d === 0 && top1.bpHit && (!top2 || top2.d >= 4))
     || (top1.d <= 2 && (!top2 || top2.d >= 8));
   const corroborated = Boolean(top1.bpHit || top1.ocrSupport || inPrevCands);
-  if (strictlyUnique && corroborated) {
+  const qReadable = iosReadableOcrKey(ocrText);
+  const pureNameMatch = qReadable.length >= 3 ? iosMatchCarName(ocrText, "", null, false) : null;
+  const ocrMatchesOtherCar = Boolean(pureNameMatch && pureNameMatch.car && pureNameMatch.car.id !== top1.car.id && pureNameMatch.conf >= 0.85);
+  const ocrContradictsTop1 = ocrMatchesOtherCar || (qReadable.length >= 6 && !top1.ocrSupport && iosNamesConflict(ocrText, "", top1.car));
+  if (strictlyUnique && corroborated && !ocrContradictsTop1) {
     const why = top1.bpHit ? "星级改满分+图纸分母唯一命中" : (top1.ocrSupport ? "星级改满分+局部车名唯一命中" : "星级改满分+候选唯一命中");
     return {
       car: top1.car,

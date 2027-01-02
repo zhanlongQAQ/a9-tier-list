@@ -106,7 +106,8 @@ function renderIosScanResults() {
   const expBtn = document.getElementById("iosExportJsonBtn");
 
   const items = iosScanState.items;
-  const hasResults = items.length > 0;
+  const prunedDupesInit = Array.isArray(iosScanState.prunedDupes) ? iosScanState.prunedDupes : [];
+  const hasResults = items.length > 0 || prunedDupesInit.length > 0;
   if (modalBox) modalBox.classList.toggle("has-results", hasResults);
   if (abortBtn) abortBtn.style.display = iosScanState.running ? "inline-flex" : "none";
 
@@ -122,7 +123,7 @@ function renderIosScanResults() {
     if (compactBar) compactBar.style.display = "none";
   }
 
-  if (!items.length) {
+  if (!hasResults) {
     if (sumBar) sumBar.style.display = "none";
     if (listEl) { listEl.style.display = "none"; listEl.innerHTML = ""; }
     if (applyBtn) applyBtn.style.display = "none";
@@ -137,11 +138,13 @@ function renderIosScanResults() {
   for (const x of items) {
     const b = iosClassifyScanItem(x).bucket;
     if (b === "confirmed") confirmedItems.push(x);
-    else if (b === "junk") lowQItems.push(x);
+    else if (b === "lowq") lowQItems.push(x);
     else reviewItems.push(x);
   }
   const mainItems = [...confirmedItems, ...reviewItems];
   const prunedDupes = Array.isArray(iosScanState.prunedDupes) ? iosScanState.prunedDupes : [];
+  const overflowDupes = Number(iosScanState.overflowDupeCount) || 0;
+  const totalDupesCnt = prunedDupes.length + overflowDupes;
   // 仅统计真正靠曲线估算的促销车（排除金车/满星角标及精确逐星表已 100% 确定星级的车）
   const promoCnt = mainItems.filter(x => x.car && x.starSource === "rank_bp_estimated").length;
   const checkedItems = items.filter(x => x.checked && x.car);
@@ -156,7 +159,7 @@ function renderIosScanResults() {
   if (expBtn) expBtn.style.display = "inline-flex";
 
   if (sumText) {
-    let txt = `已确认 ${confirmedItems.length} 辆 · 待确认 ${reviewItems.length} 条 · 低清 ${lowQItems.length} 条 · 确证重复 ${prunedDupes.length} 条（已勾选 ${checkedCnt} 辆）`;
+    let txt = `已确认 ${confirmedItems.length} 辆 · 待确认 ${reviewItems.length} 条 · 低清 ${lowQItems.length} 条 · 确证重复 ${totalDupesCnt} 条（已勾选 ${checkedCnt} 辆）`;
     if (plan.duplicates.length) txt += ` · 🛑 重复冲突 ${plan.duplicates.length} 辆`;
     if (plan.risky.length) txt += ` · ⚠️ 风险变更 ${plan.risky.length} 辆`;
     sumText.textContent = txt;
@@ -305,8 +308,8 @@ function renderIosScanResults() {
     }).join("");
 
     const clsInfo = iosClassifyScanItem(it);
-    const foldReasonHtml = clsInfo.bucket === "junk"
-      ? `<div style="font-size:11px;color:#fbbf24;margin-top:2px;">低清归类依据：${esc(clsInfo.reasonText)}</div>`
+    const foldReasonHtml = clsInfo.bucket === "lowq"
+      ? `<div style="font-size:11px;color:#fbbf24;margin-top:2px;">低清归类依据：${esc(clsInfo.reasonText)}${it.obsId ? ` · ${esc(it.obsId)}` : ""}</div>`
       : "";
     const rkStr = it.starMaxRank ? `${it.curRank ?? "-"}/${it.starMaxRank}` : "-";
     const bpStr = it.bpReq ? `${it.bpCur ?? "-"}/${it.bpReq}` : "-";
@@ -342,21 +345,25 @@ function renderIosScanResults() {
   const rowsHtml = shown.map(renderOneRow).join("") || (!showLowQSection ? `<div style="padding:18px;text-align:center;color:var(--text-sub);font-size:13px;">当前筛选下暂无条目</div>` : "");
   const lowQHtml = showLowQSection
     ? `<details class="ios-lowq-details" id="iosLowQDetails" ${iosScanState.lowQExpanded ? "open" : ""}>
-        <summary><span>🗑️ 低清/无候选残影帧（${lowQItems.length} 条 · 默认展开可自主收起，不隐藏任何记录）</span><span style="opacity:.8;font-size:11px;">展开/收起 ▾</span></summary>
+        <summary><span>🔎 低清/无候选观测（${lowQItems.length} 条 · 默认展开可自主收起，不隐藏任何记录）</span><span style="opacity:.8;font-size:11px;">展开/收起 ▾</span></summary>
         <div>${lowQItems.map(renderOneRow).join("")}</div>
       </details>`
     : "";
   const dupesHtml = prunedDupes.length
     ? `<details class="ios-lowq-details" id="iosDupesDetails" ${iosScanState.dupesExpanded ? "open" : ""}>
-        <summary><span>♻️ 确证重复帧（${prunedDupes.length} 条 · 原始截图已保留，误判可一键恢复）</span><span style="opacity:.8;font-size:11px;">展开核查 ▾</span></summary>
-        <div>${prunedDupes.map(d => `<div class="ios-row" style="grid-template-columns:56px 1fr auto;align-items:center;">
-          <img class="ios-thumb" src="${esc(d.item.thumb || "")}" alt="" />
+        <summary><span>♻️ 确证重复观测（${prunedDupes.length} 条可核查${overflowDupes ? `，另有 ${overflowDupes} 条超上限重复已仅计账本` : ""} · 支持一键恢复）</span><span style="opacity:.8;font-size:11px;">展开核查 ▾</span></summary>
+        <div>${prunedDupes.map(d => {
+          const targetDesc = d.targetLabel || (d.matchedCar ? `[${d.matchedCar.cls}] ${d.matchedCar.en}` : "同类观测");
+          const pathTag = d.path === "unmatched_merge" ? "未匹配同卡合并" : "已确认车去重";
+          return `<div class="ios-row" style="grid-template-columns:56px 1fr auto;align-items:center;">
+          ${d.item.thumb ? `<img class="ios-thumb" src="${esc(d.item.thumb)}" alt="" />` : `<div class="ios-thumb" style="display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--text-muted);">已省图</div>`}
           <div style="font-size:12px;">
-            <div style="font-weight:700;">已合并至 [${esc(d.matchedCar.cls)}] ${esc(d.matchedCar.en)}</div>
-            <div style="font-size:11px;color:var(--text-sub);margin-top:2px;">依据：${esc(d.proof || "视觉/车名一致")} · OCR:${esc((d.item.rawName || "").slice(0, 24))} · 分 ${esc(d.item.starMaxRank ? `${d.item.curRank ?? "-"}/${d.item.starMaxRank}` : "-")}</div>
+            <div style="font-weight:700;">[${esc(pathTag)}] → ${esc(targetDesc)}</div>
+            <div style="font-size:11px;color:var(--text-sub);margin-top:2px;">依据：${esc(d.proof || "视觉/车名一致")}${d.obsId ? ` · ${esc(d.obsId)}` : ""}${d.item.sourceLabel ? ` · ${esc(d.item.sourceLabel)}` : ""} · OCR:${esc((d.item.rawName || "").slice(0, 24))} · 分 ${esc(d.item.starMaxRank ? `${d.item.curRank ?? "-"}/${d.item.starMaxRank}` : "-")}</div>
           </div>
           <button class="ios-mini-btn" data-ios-restore-dup="${esc(d.item.uid)}">↩️ 恢复到待确认</button>
-        </div>`).join("")}</div>
+        </div>`;
+        }).join("")}</div>
       </details>`
     : "";
 
@@ -375,8 +382,14 @@ function renderIosScanResults() {
         const idx = (iosScanState.prunedDupes || []).findIndex(d => d.item && d.item.uid === uid);
         if (idx < 0) return;
         const [entry] = iosScanState.prunedDupes.splice(idx, 1);
+        if (Array.isArray(iosScanState.unmatchedMergeDupes)) {
+          const mi = iosScanState.unmatchedMergeDupes.findIndex(d => d.item && d.item.uid === uid);
+          if (mi >= 0) iosScanState.unmatchedMergeDupes.splice(mi, 1);
+        }
         if (!iosScanState.restoredUids) iosScanState.restoredUids = new Set();
         iosScanState.restoredUids.add(uid);
+        if (!Array.isArray(iosScanState.rawUnmatched)) iosScanState.rawUnmatched = [];
+        if (!iosScanState.rawUnmatched.some(x => x.uid === uid)) iosScanState.rawUnmatched.push(entry.item);
         if (!iosScanState.items.some(x => x.uid === uid)) iosScanState.items.push(entry.item);
         renderIosScanResults();
         showToast("已恢复该观测记录到待确认列表");
@@ -575,7 +588,10 @@ _iosBind("iosZoomClose", "click", () => { const ov = document.getElementById("io
 _iosBind("iosClearBtn", "click", () => {
   iosScanState.items = [];
   iosScanState.rawUnmatched = [];
+  iosScanState.unmatchedMergeDupes = [];
   iosScanState.prunedDupes = [];
+  iosScanState.overflowDupeCount = 0;
+  iosScanState.ledger = null;
   if (iosScanState.restoredUids) iosScanState.restoredUids.clear();
   const pw = document.getElementById("iosProgressWrap");
   if (pw) pw.style.display = "none";

@@ -198,7 +198,7 @@ async function iosRecognizeCanvasSafe(worker, canvas, timeoutMs = 8000, psm) {
 }
 
 
-async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameCache) {
+async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameCache, mergeDupes) {
   const rawBoxes = iosDetectCardBoxes(fr.rgba, fr.W, fr.H);
   counters.frames++;
   if (!rawBoxes.length) {
@@ -221,15 +221,16 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
     let rawName = "";
     let bestMatch = { car: null, suggestedCar: null, conf: 0, ambiguous: false, gap: 0, candidates: [], reason: "" };
     const cacheSig = iosBuildCardCacheSig(cardImg, vis, rk, bp);
-    const cached = nameCache ? iosFindCachedNameMatch(cacheSig, nameCache) : null;
+    const cached = (!iosScanState.disableOcrCache && nameCache) ? iosFindCachedNameMatch(cacheSig, nameCache) : null;
     let cacheAccepted = false;
     if (cached && cached.match && cached.match.car && cached.match.conf >= 0.88 && cached.rawName) {
-      // 用当前卡面实读性能分复验缓存车名，有任何歧义或分差不符立即回退重新 OCR
+      // 安全缓存仅在全库无同分候选且双指纹高纹理高相关(corr>=0.96, MAD<8.5)时才允许复验复用，避免跳过当帧 OCR 吞掉撞分异车
       const reMatch = iosMatchCarName(cached.rawName, "", rk.max, isExactMax, matchEv);
-      if (reMatch.car && !reMatch.ambiguous && reMatch.car.id === cached.match.car.id && reMatch.conf >= 0.88 && iosRankConsistentWithCar(reMatch.car, rk.max, vis.isGold)) {
+      if (reMatch.car && !reMatch.ambiguous && reMatch.car.id === cached.match.car.id && reMatch.conf >= 0.88 && iosRankConsistentWithCar(reMatch.car, rk.max, vis.isGold) && !iosRankStateHasOtherCandidates(reMatch.car, cacheSig.ev)) {
         bestMatch = reMatch;
         rawName = cached.rawName;
         cacheAccepted = true;
+        counters.cacheHits = (counters.cacheHits || 0) + 1;
       }
     }
     if (!cacheAccepted) {
@@ -237,7 +238,10 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
       if (activeWorker) {
         // 默认使用 PSM 6（兼顾单行与双行车名，避免 Tesseract.js 在 CHALLENGER\nSRT8 等双行名上用 PSM 7 失效）
         const c3 = iosPrepNameCanvas(cardImg, 3, false);
+        const tOcr1 = Date.now();
         const t3 = await iosRecognizeCanvasSafe(activeWorker, c3, 8000, "6");
+        counters.ocrCalls = (counters.ocrCalls || 0) + 1;
+        counters.ocrMs = (counters.ocrMs || 0) + (Date.now() - tOcr1);
         if (iosScanState.aborted) break;
         const m3 = iosMatchCarName(t3, "", rk.max, isExactMax, matchEv);
         if (t3) rawName = t3;
@@ -251,7 +255,10 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
           const w2 = iosScanState.ocrWorker || worker;
           if (w2 && !iosScanState.aborted) {
             const c5 = iosPrepNameCanvas(cardImg, 4, true);
+            const tOcr2 = Date.now();
             const t5 = await iosRecognizeCanvasSafe(w2, c5, 8000, "6");
+            counters.ocrCalls = (counters.ocrCalls || 0) + 1;
+            counters.ocrMs = (counters.ocrMs || 0) + (Date.now() - tOcr2);
             if (iosScanState.aborted) break;
             const m5 = iosMatchCarName(t5, "", rk.max, isExactMax, matchEv);
             let pickM = m5, pickTxt = t5;
@@ -289,16 +296,79 @@ async function iosProcessFrameRGBA(fr, worker, byCar, unmatched, counters, nameC
   // 统一委托给 L3 融合决策引擎（列序夹逼 → 全库逐星精确表反查 → 孤立单卡护栏）
   iosResolveFrameSlots(slotEntries);
 
-  for (const s of slotEntries) {
+  for (let slotIdx = 0; slotIdx < slotEntries.length; slotIdx++) {
+    const s = slotEntries[slotIdx];
     const obs = iosEvaluateCardObservation(s.bestMatch, s.vis, s.rk, s.bp, s.rawName, iosCardToThumbDataUrl(s.cardImg));
+    counters.obsSeq = (counters.obsSeq || 0) + 1;
+    obs.obsId = `obs_f${counters.frames}_s${slotIdx + 1}_${counters.obsSeq}`;
+    obs.sourceLabel = fr.label || `frame#${counters.frames}`;
     obs._artFp = s.cacheSig ? s.cacheSig.artFp : null;
     if (obs.car) {
-      if (byCar.has(obs.car.id)) byCar.set(obs.car.id, iosMergeBestObs(byCar.get(obs.car.id), obs));
-      else byCar.set(obs.car.id, obs);
+      if (byCar.has(obs.car.id)) {
+        const prevM = byCar.get(obs.car.id);
+        const mConflict = iosCheckMatchedMergeConflict(prevM, obs);
+        if (mConflict.conflicted) {
+          // matched->matched 存在实质冲突：绝不静默吞掉，原条目降为待核对，冲突观测保留在可审查列表并有界去重
+          counters.matchedConflicts = (counters.matchedConflicts || 0) + 1;
+          prevM.checked = false;
+          prevM.needsReview = true;
+          if (!String(prevM.starNote || "").includes("同车ID冲突")) {
+            prevM.starNote = `⚠️ 检测到同车ID冲突观测（${mConflict.reasonText}），请人工核对（原：${prevM.starNote || ""}）`;
+          }
+          const conflictObs = Object.assign({}, obs, {
+            uid: `mconf_${obs.obsId}`,
+            id: "",
+            car: null,
+            suggestedCar: prevM.car,
+            candidates: obs.candidates && obs.candidates.length ? obs.candidates : [{ car: prevM.car, score: obs.matchConf || 0.7 }],
+            ambiguous: true,
+            checked: false,
+            needsReview: true,
+            conflictWithUid: prevM.uid,
+            starNote: `⚠️ 与已匹配 ${prevM.car.en} 冲突（${mConflict.reasonText}），已保留供人工核查`,
+          });
+          const cDup = iosFindSameUnmatchedCard(conflictObs, s.cacheSig, unmatched);
+          if (!cDup) {
+            unmatched.push(conflictObs);
+          } else if (Array.isArray(mergeDupes)) {
+            iosArchiveDupeBounded(mergeDupes, {
+              obsId: conflictObs.obsId,
+              item: conflictObs,
+              matchedCar: prevM.car,
+              targetUid: cDup.match.uid,
+              targetLabel: `冲突观测 (${prevM.car.en})`,
+              path: "unmatched_merge",
+              proofCode: cDup.proofCode,
+              proof: cDup.proofText,
+            }, counters);
+          }
+        } else {
+          counters.matchedFrameMerges = (counters.matchedFrameMerges || 0) + 1;
+          const bestM = iosMergeBestObs(prevM, obs);
+          bestM._mergedCount = (prevM._mergedCount || 1) + 1;
+          byCar.set(obs.car.id, bestM);
+        }
+      } else {
+        obs._mergedCount = 1;
+        byCar.set(obs.car.id, obs);
+      }
     } else {
-      // 未匹配卡按视觉指纹 + 性能分去重，避免同一张模糊卡在多帧里重复堆成上百条「待人工确认」
-      if (!iosIsSameUnmatchedCard(obs, s.cacheSig, unmatched)) {
+      // 路径 1 去重：统一身份判定；确证重复不再静默丢弃，而是有界归档到 mergeDupes 支持核查与一键恢复
+      const dupHit = iosFindSameUnmatchedCard(obs, s.cacheSig, unmatched);
+      if (!dupHit) {
         unmatched.push(obs);
+      } else if (Array.isArray(mergeDupes)) {
+        const tgt = dupHit.match;
+        iosArchiveDupeBounded(mergeDupes, {
+          obsId: obs.obsId,
+          item: obs,
+          matchedCar: tgt.suggestedCar || null,
+          targetUid: tgt.uid,
+          targetLabel: tgt.suggestedCar ? `待确认候选 [${tgt.suggestedCar.cls}] ${tgt.suggestedCar.en}` : `待确认观测 (${tgt.rawName || tgt.obsId || tgt.uid})`,
+          path: "unmatched_merge",
+          proofCode: dupHit.proofCode,
+          proof: dupHit.proofText,
+        }, counters);
       }
     }
   }
@@ -676,6 +746,9 @@ async function iosScanFiles(fileList) {
     frames: 0,
     nonGarageFrames: 0,
     cards: 0,
+    obsSeq: 0,
+    matchedFrameMerges: 0,
+    overflowDupes: 0,
     cancelled: false,
     statusKind: "ok",
   };
@@ -684,6 +757,7 @@ async function iosScanFiles(fileList) {
     const worker = await iosEnsureOcrWorker(m => setStatus(m, 8));
     const byCar = new Map();
     const rawUnmatched = [];
+    const unmatchedMergeDupes = Array.isArray(iosScanState.unmatchedMergeDupes) ? [...iosScanState.unmatchedMergeDupes] : [];
     const nameCache = [];
     for (const prev of iosScanState.items) {
       if (prev.car) byCar.set(prev.car.id, prev);
@@ -700,7 +774,7 @@ async function iosScanFiles(fileList) {
       }
     }
 
-    // 非破坏性派生结果视图：绝不覆盖原始 rawUnmatched，确证重复单独归档并支持一键恢复
+    // 非破坏性派生结果视图：两条去重路径（matched_prune + unmatched_merge）全部进入统一可恢复账本
     const syncLiveResults = () => {
       const restored = iosScanState.restoredUids || new Set();
       const forcedKept = [];
@@ -709,15 +783,28 @@ async function iosScanFiles(fileList) {
         if (restored.has(u.uid)) forcedKept.push(u);
         else toCheck.push(u);
       }
-      const prunedDupes = [];
-      const keptUnm = iosPruneUnmatchedAgainstMatched(toCheck, byCar, prunedDupes);
+      const matchedPruneDupes = [];
+      const keptUnm = iosPruneUnmatchedAgainstMatched(toCheck, byCar, matchedPruneDupes);
+      const activeMergeDupes = unmatchedMergeDupes.filter(d => d && d.item && !restored.has(d.item.uid));
+      const allDupes = [];
+      const overflowBox = { overflowDupes: counters.overflowDupes || 0 };
+      for (const d of matchedPruneDupes) iosArchiveDupeBounded(allDupes, d, overflowBox);
+      for (const d of activeMergeDupes) iosArchiveDupeBounded(allDupes, d, overflowBox);
       iosScanState.rawUnmatched = rawUnmatched;
-      iosScanState.prunedDupes = prunedDupes;
+      iosScanState.unmatchedMergeDupes = activeMergeDupes;
+      iosScanState.prunedDupes = allDupes;
+      iosScanState.overflowDupeCount = overflowBox.overflowDupes;
       iosScanState.items = [
         ...Array.from(byCar.values()).sort((a, b) => (b.car.rank - a.car.rank) || a.car.en.localeCompare(b.car.en)),
         ...forcedKept,
         ...keptUnm,
       ];
+      iosScanState.ledger = {
+        totalObservations: counters.cards,
+        matchedFrameMerges: counters.matchedFrameMerges || 0,
+        archivedDupes: allDupes.length,
+        overflowDupes: overflowBox.overflowDupes,
+      };
       renderIosScanResults();
     };
 
@@ -744,7 +831,7 @@ async function iosScanFiles(fileList) {
               );
             },
             async (fr, tNow, dur, vfCnt) => {
-              await iosProcessFrameRGBA(fr, worker, byCar, rawUnmatched, counters, nameCache);
+              await iosProcessFrameRGBA(fr, worker, byCar, rawUnmatched, counters, nameCache, unmatchedMergeDupes);
               const frac = dur > 0 ? Math.min(1, tNow / dur) : 0;
               setStatus(
                 `正在识图 ${f.name}（${tNow.toFixed(1)}s / ${dur.toFixed(1)}s · 有效画面 ${vfCnt} · 已识别 ${byCar.size} 辆车）...`,
@@ -759,7 +846,7 @@ async function iosScanFiles(fileList) {
           const imf = await iosRaceTimeoutOrAbort(iosExtractImageFile(f), 10000, "图片解码超时或文件损坏");
           for (const fr of imf) {
             if (iosScanState.aborted) break;
-            await iosProcessFrameRGBA(fr, worker, byCar, rawUnmatched, counters);
+            await iosProcessFrameRGBA(fr, worker, byCar, rawUnmatched, counters, null, unmatchedMergeDupes);
           }
           if (!iosScanState.aborted) counters.filesOk++;
           syncLiveResults();
