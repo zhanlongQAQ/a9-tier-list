@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>A9 国服强度排行榜 & 个人车库养车规划</title>
+<style>
+__STYLE_CSS__
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-logo">A9</div>
+      <div>
+        <h1>A9 国服强度榜 & 车库养车规划</h1>
+        <div class="brand-sub" id="metaSub">全车库 353 辆 · 9 大多人段位 + 6 大等级 + 个人车库联动</div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" id="mainNav">
+      <button class="nav-tab active" data-tab="planner">🎯 养车优先级</button>
+      <button class="nav-tab" data-tab="wildcard">🃏 万能卡分配</button>
+      <button class="nav-tab" data-tab="guide">💡 养成攻略</button>
+      <button class="nav-tab" data-tab="mp">🏆 多人段位榜</button>
+      <button class="nav-tab" data-tab="cls">🚗 各等级排行</button>
+      <button class="nav-tab" data-tab="gauntlet">🏟️ 擂台选车</button>
+      <button class="nav-tab" data-tab="audit">📋 车库核对</button>
+    </nav>
+
+    <div class="top-actions">
+      <button class="btn" id="btnGuide" title="查看使用说明与安卓 JSON 导入教程">📖 教程</button>
+      <button class="btn" id="btnQuickEdit" title="开启后每行直接显示 1★~6★/满星 快捷按钮，点一下立刻全局同步">⚡ 快捷改星: 关</button>
+      <button class="btn" id="btnExportCsv" title="导出当前列表为 Excel 可直接打开的 CSV">📥 导出 CSV</button>
+      <button class="btn" id="btnBackup" title="导出个人车库修改备份">💾 备份</button>
+      <button class="btn" id="btnImport" title="导入本工具备份 JSON（支持覆盖恢复/合并）或安卓「A9 车库导出」JSON">📂 导入 JSON</button>
+      <button class="btn" id="btnIosScan" title="iOS / 苹果玩家直接上传车库截图或录屏，自动识别车型、拥有状态、促销遮挡星级并核对导入">📱 iOS 识图</button>
+      <button class="btn" id="btnUndoImport" title="撤销最近一次导入或恢复备份，回到操作前车库状态" style="display:none">↩️ 撤销导入</button>
+      <button class="btn" id="btnResetAll" title="清空浏览器手动修改，恢复初始状态" style="display:none">🔄 重置</button>
+      <button class="btn" id="btnTheme" title="切换浅色/深色主题">🌙</button>
+      <input type="file" id="fileImport" accept=".json" style="display:none" />
+    </div>
+  </div>
+</header>
+
+<main class="container" id="app"></main>
+
+<!-- Guide Modal -->
+<div class="modal-bg" id="guideModal">
+  <div class="modal guide-modal">
+    <div class="modal-hd">
+      <div>
+        <div style="font-weight:800;font-size:16px;">📖 A9 强度榜 & 车库工具使用教程</div>
+        <div style="font-size:12px;color:var(--text-sub);">单文件离线可用 · 数据仅存本地浏览器 · 改完一处全站实时联动</div>
+      </div>
+      <button class="modal-close" id="gClose">×</button>
+    </div>
+
+    <div class="guide-sec">
+      <h3>1. 核心页面分别怎么用？</h3>
+      <ul>
+        <li><b>🎯 养车优先级</b>：录完你自己的车库后，自动体检 9 大段位 & 6 大车阶的战力短板，告诉你优先升星/解锁哪几辆车。</li>
+        <li><b>🃏 万能卡分配</b>：通行证或活动多了 <b>D / C / B / A / S 万能卡</b> 不知道给谁？选好对应等级，直接给出你车库里最值得喂卡的 Top 3 推荐。</li>
+        <li><b>💡 养成攻略</b>：强度党专属资源优先级指南（为什么优先死磕金卡、直接跳过车贴/弹效、通行证万能卡怎么花、新手与老手养车节奏）。</li>
+        <li><b>🏆 多人段位榜</b>：收录国服全部 <b>9 大排位段位</b>（传奇 → 青铜，共 353 辆），直接看同段位里跨等级赛车（如强 A vs 弱 S）的真实实战梯队与全服均分。</li>
+        <li><b>🚗 各等级排行</b>：补齐 <b>R / S / A / B / C / D</b> 全 6 个车阶的独立排行榜（S 车同步官方「S车从夯到拉」专项榜）。</li>
+        <li><b>🏟️ 擂台选车</b>：整合 <b>RacePick 国服五区 + 四区 83 图全量 71 辆实测圈速</b>，支持 <b>「按我车库推荐 Top 5」</b>、赛道极速/加速分类与车库平替兜底，不再对着满屏 R 车干瞪眼。</li>
+      </ul>
+    </div>
+
+    <div class="guide-sec">
+      <h3>2. 怎么录入自己的车库？（三种方式任选）</h3>
+      <ul>
+        <li><b>方式 A · 安卓玩家一键导入 JSON（最快）</b>：
+          <br/>如果你有安卓设备，可以用常用的 <b>「A9 车库导出」</b> 工具直接读取游戏内的真实车库，导出一个 <span class="kbd">.json</span> 文件；然后点本页面右上角 <span class="kbd">📂 导入 JSON</span> 选择该文件，即可一次性自动匹配并导入全部车辆的拥有状态与星级！</li>
+        <li><b>方式 B · 苹果 iOS 截图 / 录屏自动识图（零安装，推荐 iPhone / iPad）</b>：
+          <br/>苹果端导不出 JSON？直接在游戏车库里<b>横向慢慢滑动录屏</b>（或翻页截几张图），点右上角 <span class="kbd">📱 iOS 识图</span> 选图/选视频即可在本地浏览器自动识别！即使遇到<b>粉色促销倒计时条挡住星星</b>，也能结合性能分上限与升星图纸分母自动反推星级；支持残缺车库增量合并，导入前会带缩略图让你 1 秒核对。</li>
+        <li><b>方式 C · 网页内手动快填（通用，30 秒搞定）</b>：
+          <br/>点右上角 <span class="kbd">⚡ 快捷改星</span> 打开快捷模式，表格里每辆车直接显示 <span class="kbd">未</span> <span class="kbd">1★</span>…<span class="kbd">6★</span> <span class="kbd">满星</span> 按钮，点一下即可秒改！<b>不需要 353 辆全填</b>，只把你常开或正在养的几十辆主力车勾上，养车优先级和万能卡推荐立刻生效。</li>
+      </ul>
+    </div>
+
+    <div class="guide-sec">
+      <h3>3. 实时联动 & 数据备份</h3>
+      <ul>
+        <li>在任意页面改完星级，<b>其余 3 个页面的排名、战力体检、万能卡推荐都会毫秒级自动重算</b>，并自动保存在你当前浏览器的本地存储里（关掉网页再打开还在）。</li>
+        <li>清理浏览器缓存或换手机/电脑前，点右上角 <span class="kbd">💾 备份</span> 导出你的专属车库 JSON，到新设备点 <span class="kbd">📂 导入 JSON</span> 即可无损恢复；点 <span class="kbd">📥 导出 CSV</span> 还能直接用 Excel 打开当前榜单。</li>
+      </ul>
+    </div>
+
+    <div class="modal-ft">
+      <button class="btn" id="gOpenIosScan">📱 iOS 截图/录屏识图</button>
+      <button class="btn" id="gOpenImport">📂 导入车库 JSON</button>
+      <button class="btn btn-primary" id="gEnableQuick">⚡ 开启快捷改星</button>
+    </div>
+  </div>
+</div>
+
+<!-- Garage Edit Modal -->
+<div class="modal-bg" id="editModal">
+  <div class="modal">
+    <div class="modal-hd">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <img id="mThumb" class="car-thumb" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="" />
+        <div>
+          <div id="mTitle" style="font-weight:800;font-size:15px;"></div>
+          <div id="mSub" style="font-size:12px;color:var(--text-sub);"></div>
+        </div>
+      </div>
+      <button class="modal-close" id="mClose">×</button>
+    </div>
+
+    <div class="form-row">
+      <span class="form-label">拥有状态</span>
+      <div class="star-picker" id="mOwnPicker">
+        <button class="sp-btn" data-own="owned">✅ 已拥有</button>
+        <button class="sp-btn" data-own="keywait">🔑 未拥有(有星级/缺钥匙)</button>
+        <button class="sp-btn" data-own="none">⬜ 未拥有</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <span class="form-label">当前星级</span>
+      <div class="star-picker" id="mStarPicker"></div>
+    </div>
+
+    <div class="form-row chk-row">
+      <label><input type="checkbox" id="mMaxed" /> 已满星</label>
+      <label><input type="checkbox" id="mGold" /> 已满改(金车)</label>
+      <label><input type="checkbox" id="mKey" /> 钥匙车 🔑</label>
+      <label><input type="checkbox" id="mWish" /> 加入心愿单 ⭐</label>
+    </div>
+
+    <div class="form-row">
+      <span class="form-label">个人备注（如：差 12 图升 5★ / 等寻车）</span>
+      <input type="text" class="note-input" id="mNote" placeholder="可留空..." />
+    </div>
+
+    <div class="modal-ft">
+      <button class="btn" id="mResetOne">恢复扫描初始值</button>
+      <button class="btn btn-primary" id="mSave">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-page Confirm Modal (works inside sandboxed sidebars/iframes) -->
+<div class="modal-bg" id="confirmModal">
+  <div class="modal" style="max-width:420px;">
+    <div class="modal-hd">
+      <div id="cmTitle" style="font-weight:800;font-size:15px;">请确认操作</div>
+      <button class="modal-close" id="cmClose">×</button>
+    </div>
+    <div id="cmBody" style="font-size:13px;color:var(--text-sub);line-height:1.6;"></div>
+    <div class="modal-ft">
+      <button class="btn" id="cmCancel">取消</button>
+      <button class="btn btn-primary" id="cmOk">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-page Import Mode / Conflict / Report Modal -->
+<div class="modal-bg" id="importModal">
+  <div class="modal" style="max-width:600px;max-height:86vh;overflow-y:auto;">
+    <div class="modal-hd">
+      <div id="imTitle" style="font-weight:800;font-size:15px;">📂 导入车库 JSON</div>
+      <button class="modal-close" id="imClose">×</button>
+    </div>
+    <div id="imBody" style="font-size:13px;color:var(--text-sub);line-height:1.65;"></div>
+    <div class="modal-ft" id="imFooter" style="flex-wrap:wrap;">
+      <button class="btn" id="imCancel">取消</button>
+      <button class="btn" id="imMerge" title="只把备份里已拥有/修改过的车合并进来，不删除你之后新解锁的车">➕ 仅合并导入</button>
+      <button class="btn btn-primary" id="imRestore" title="用备份完整替换当前车库状态（支持一键撤销）">🔄 覆盖恢复备份</button>
+      <button class="btn btn-primary" id="imConfirmExternal" style="display:none">✅ 确认导入校验通过项</button>
+    </div>
+  </div>
+</div>
+
+<!-- iOS Screenshot & Screen-Recording Scanner Modal -->
+<div class="modal-bg" id="iosScanModal">
+  <div class="modal ios-modal" id="iosModalBox">
+    <div class="modal-hd">
+      <div>
+        <div style="font-weight:800;font-size:15px;">📱 iOS 车库截图 / 录屏自动识图导入</div>
+        <div class="ios-hd-sub" style="font-size:12px;color:var(--text-sub);">纯本地浏览器运行 · 不上传图片视频 · 自动过滤边缘半卡、识别钥匙车并反推粉色促销遮挡星级</div>
+      </div>
+      <button class="modal-close" id="iosClose">×</button>
+    </div>
+
+    <div class="ios-compact-bar" id="iosCompactAddBar">
+      <span id="iosCompactInfo" style="color:var(--text-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已扫完</span>
+      <button class="ios-mini-btn" id="iosCompactAddBtn" style="flex-shrink:0;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.4);color:#7dd3fc;">➕ 补传图/录屏</button>
+    </div>
+
+    <div class="ios-dropzone" id="iosDropzone">
+      <div style="font-size:14px;font-weight:700;margin-bottom:4px;">点击选择或拖入游戏车库截图（可多选）或录屏视频（MP4 / MOV）</div>
+      <div style="font-size:12px;color:var(--text-sub);line-height:1.55;">
+        拍摄小贴士：在游戏车库横向慢慢滑屏录一段视频，或分车阶截几张图；<b>促销条挡住星星、车库残缺、画面重叠都没关系</b>，只会增量合并识别到的车，不会清空你已手动记录的车。<br><span style="color:#fbbf24;">⚠️ 请用手机原画录屏/截图直接导入，切勿用微信普通转发压缩视频（会压糊英文小字；微信转发请务必勾选「原图/原视频」或发文件）。</span>
+      </div>
+      <input type="file" id="iosFileInput" accept="image/*,video/*" multiple style="display:none" />
+    </div>
+
+    <div class="ios-progress-wrap" id="iosProgressWrap" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
+        <span id="iosProgressText" style="flex:1;min-width:0;line-height:1.45;">准备识别...</span>
+        <button class="ios-mini-btn" id="iosAbortBtn" style="flex-shrink:0;white-space:nowrap;">⏹ 停止</button>
+      </div>
+      <div class="ios-bar"><div class="ios-bar-fill" id="iosBarFill"></div></div>
+    </div>
+
+    <div id="iosSummaryBar" style="display:none;margin-top:6px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;">
+      <div id="iosSummaryText" style="font-weight:700;"></div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+        <button class="ios-mini-btn active" data-ios-filter="all" id="iosFilterAll">全部</button>
+        <button class="ios-mini-btn" data-ios-filter="promo" id="iosFilterPromo">🏷️ 促销估算</button>
+        <button class="ios-mini-btn" data-ios-filter="review" id="iosFilterReview">⚠️ 需确认</button>
+        <button class="ios-mini-btn" data-ios-filter="lowq" id="iosFilterLowQ">🗑️ 低清</button>
+        <button class="ios-mini-btn ios-batch-btn" id="iosCheckAllShownBtn" style="display:none">✅ 一键勾选估算</button>
+      </div>
+    </div>
+
+    <div class="ios-results-scroll" id="iosResultsList" style="display:none"></div>
+
+    <div class="modal-ft" style="flex-wrap:wrap;margin-top:10px;">
+      <button class="btn" id="iosClearBtn" style="display:none">🗑️ 清空</button>
+      <button class="btn" id="iosExportJsonBtn" style="display:none">📥 导出 JSON</button>
+      <button class="btn" id="iosCancelBtn">关闭</button>
+      <button class="btn btn-primary" id="iosApplyBtn" style="display:none">✅ 合并导入已勾选车辆（支持撤销）</button>
+    </div>
+  </div>
+</div>
+
+<div class="ios-zoom-overlay" id="iosZoomOverlay">
+  <img id="iosZoomImg" src="" alt="车卡放大预览" />
+  <div id="iosZoomCaption" style="margin-top:10px;font-size:13px;color:#e2e8f0;text-align:center;"></div>
+  <button class="btn" style="margin-top:12px;" id="iosZoomClose">点击任意处关闭放大图</button>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+__APP_JS__
+</script>
+</body>
+</html>
