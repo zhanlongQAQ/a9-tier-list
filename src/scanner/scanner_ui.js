@@ -272,11 +272,22 @@ function renderIosScanResults() {
     else if (it.needsReview) badge = `<span class="ios-badge ios-badge-warn">⚠️ 需确认</span>`;
     else badge = `<span class="ios-badge ios-badge-ok">✅ 高置信度</span>`;
 
-    // 为未匹配、歧义或待核对项提供下拉选车（候选区与全库兜底区明确分组，全库按与实读性能分最接近排序）
+    // 为未匹配、歧义或待核对项提供一键候选大按钮 + 全宽下拉选车（候选区与全库兜底区明确分组，全库按与实读性能分最接近排序）
+    let quickCandsHtml = "";
     let carSelectHtml = "";
     if (!it.car || it.needsReview || it.ambiguous) {
       const candIds = new Set((it.candidates || []).map(x => x.car.id));
       const topCands = (it.candidates || []).map(x => x.car);
+      if (it.suggestedCar && !candIds.has(it.suggestedCar.id)) {
+        topCands.unshift(it.suggestedCar);
+        candIds.add(it.suggestedCar.id);
+      }
+      if (topCands.length) {
+        quickCandsHtml = `<div class="ios-quick-cands">${topCands.slice(0, 4).map(c => {
+          const isSel = Boolean(it.car && it.car.id === c.id);
+          return `<button type="button" class="ios-cand-chip ${isSel ? "selected" : ""}" data-ios-pick-car="${esc(it.uid)}" data-car-id="${esc(c.id)}">${isSel ? "✅" : "👆 一键选定"} [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · ${c.rank}</button>`;
+        }).join("")}</div>`;
+      }
       const restCars = sortedCars.filter(c => !candIds.has(c.id));
       const restSorted = it.starMaxRank
         ? restCars.sort((a, b) => {
@@ -286,7 +297,7 @@ function renderIosScanResults() {
             return Math.abs(a.rank - it.starMaxRank) - Math.abs(b.rank - it.starMaxRank);
           })
         : restCars;
-      const optList = [`<option value="">-- 请选择/确认车型 --</option>`];
+      const optList = [`<option value="">-- 点此搜索/手选其他车型（全库 353 车） --</option>`];
       if (topCands.length) {
         optList.push(`<optgroup label="⭐ 系统推荐候选（共 ${topCands.length} 辆）">`);
         for (const c of topCands) {
@@ -309,7 +320,7 @@ function renderIosScanResults() {
 
     const clsInfo = iosClassifyScanItem(it);
     const foldReasonHtml = clsInfo.bucket === "lowq"
-      ? `<div style="font-size:11px;color:#fbbf24;margin-top:2px;">低清归类依据：${esc(clsInfo.reasonText)}${it.obsId ? ` · ${esc(it.obsId)}` : ""}</div>`
+      ? `<div style="font-size:12px;color:#fbbf24;margin-top:4px;">低清归类依据：${esc(clsInfo.reasonText)}${it.obsId ? ` · ${esc(it.obsId)}` : ""}</div>`
       : "";
     const rkStr = it.starMaxRank ? `${it.curRank ?? "-"}/${it.starMaxRank}` : "-";
     const bpStr = it.bpReq ? `${it.bpCur ?? "-"}/${it.bpReq}` : "-";
@@ -321,24 +332,25 @@ function renderIosScanResults() {
         <img class="ios-thumb" src="${esc(it.thumb)}" alt="" />
         <span class="ios-thumb-zoom-hint">🔍</span>
       </span>
-      <div>
-        <div style="font-weight:800;font-size:13px;">${it.car ? `[${esc(it.car.cls)}] ${esc(it.car.en)}` : (it.ambiguous ? "存在多个候选车型（请手动选择）" : "待手动指定车型")} ${badge}</div>
-        <div style="font-size:11px;color:var(--text-sub);margin-top:2px;">
+      <div class="ios-row-info">
+        <div style="font-weight:800;font-size:14px;line-height:1.35;">${it.car ? `[${esc(it.car.cls)}] ${esc(it.car.en)}` : (it.ambiguous ? "存在多个候选车型（请一键点选或手选）" : "待手动指定车型")} ${badge}</div>
+        <div style="font-size:12px;color:var(--text-sub);margin-top:3px;">
           ${it.car && it.car.zh ? `${esc(it.car.zh)} · ` : ""}分 ${esc(rkStr)} · 图纸 ${esc(bpStr)}
           ${it.rawName ? ` · OCR:${esc(it.rawName.slice(0, 24))}` : ""}
         </div>
         ${foldReasonHtml}
         ${diffHtml}
+        ${quickCandsHtml}
         ${carSelectHtml}
       </div>
-      <div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:5px;">
+      <div class="ios-row-actions">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
           <button class="ios-mini-btn ${it.owned ? "own-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="owned">✅ 已拥有</button>
           <button class="ios-mini-btn ${!it.owned && it.isKeyLocked ? "key-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="key">🔑 缺钥匙</button>
           <button class="ios-mini-btn ${!it.owned && !it.isKeyLocked ? "unown-active" : ""}" data-ios-own="${esc(it.uid)}" data-val="unowned">⬜ 未拥有</button>
         </div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap;">${starBtns}</div>
-        <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(it.starNote)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${starBtns}</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:5px;">${esc(it.starNote)}</div>
       </div>
     </div>`;
   };
@@ -449,45 +461,49 @@ function renderIosScanResults() {
         if (ov) ov.classList.add("open");
       };
     });
-    listEl.querySelectorAll("[data-ios-car]").forEach(el => {
-      el.onchange = () => {
-        const it = iosScanState.items.find(x => x.uid === el.dataset.iosCar);
-        if (!it) return;
-        const car = RAW_DATA.cars.find(c => c.id === el.value) || null;
-        it.car = car;
-        it.id = car ? car.id : "";
-        it.ambiguous = false;
-        if (!it.fieldConf) it.fieldConf = {};
-        if (car) {
-          it.ms = getMaxStars(car);
-          it.fieldConf.car = "high";
-          if (it.isGold) {
-            it.stars = it.ms; it.starSource = "gold_badge_exact"; it.starNote = `👑 金车满改 ${it.ms}★`;
-            it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
-          } else if (it.isMaxBadge) {
-            it.stars = it.ms; it.starSource = "max_badge_exact"; it.starNote = `⭐ 满星 ${it.ms}★`;
-            it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
-          } else if (it.promoBlocked) {
-            const inf = iosInferStarWhenPromo(car, it.owned, it.isKeyLocked, it.starMaxRank, it.bpReq);
-            it.stars = inf.stars; it.starSource = inf.source; it.starNote = inf.note;
-            it.fieldConf.stars = inf.conf || "unknown";
-            it.needsReview = it.fieldConf.stars !== "high";
-            it.checked = it.fieldConf.stars === "high";
-          } else if (it.stars != null) {
-            it.stars = Math.min(it.ms, it.stars);
-            it.needsReview = it.fieldConf.stars !== "high";
-            it.checked = it.fieldConf.stars === "high";
-          } else {
-            it.needsReview = true;
-            it.checked = false;
-          }
+    const assignCarById = (uid, carId) => {
+      const it = iosScanState.items.find(x => x.uid === uid);
+      if (!it) return;
+      const car = RAW_DATA.cars.find(c => c.id === carId) || null;
+      it.car = car;
+      it.id = car ? car.id : "";
+      it.ambiguous = false;
+      if (!it.fieldConf) it.fieldConf = {};
+      if (car) {
+        it.ms = getMaxStars(car);
+        it.fieldConf.car = "high";
+        if (it.isGold) {
+          it.stars = it.ms; it.starSource = "gold_badge_exact"; it.starNote = `👑 金车满改 ${it.ms}★`;
+          it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
+        } else if (it.isMaxBadge) {
+          it.stars = it.ms; it.starSource = "max_badge_exact"; it.starNote = `⭐ 满星 ${it.ms}★`;
+          it.fieldConf.stars = "high"; it.needsReview = false; it.checked = true;
+        } else if (it.promoBlocked) {
+          const inf = iosInferStarWhenPromo(car, it.owned, it.isKeyLocked, it.starMaxRank, it.bpReq);
+          it.stars = inf.stars; it.starSource = inf.source; it.starNote = inf.note;
+          it.fieldConf.stars = inf.conf || "unknown";
+          it.needsReview = it.fieldConf.stars !== "high";
+          it.checked = it.fieldConf.stars === "high";
+        } else if (it.stars != null) {
+          it.stars = Math.min(it.ms, it.stars);
+          it.needsReview = it.fieldConf.stars !== "high";
+          it.checked = it.fieldConf.stars === "high";
         } else {
-          it.fieldConf.car = "none";
-          it.checked = false;
           it.needsReview = true;
+          it.checked = false;
         }
-        renderIosScanResults();
-      };
+      } else {
+        it.fieldConf.car = "none";
+        it.checked = false;
+        it.needsReview = true;
+      }
+      renderIosScanResults();
+    };
+    listEl.querySelectorAll("[data-ios-pick-car]").forEach(el => {
+      el.onclick = () => assignCarById(el.dataset.iosPickCar, el.dataset.carId);
+    });
+    listEl.querySelectorAll("[data-ios-car]").forEach(el => {
+      el.onchange = () => assignCarById(el.dataset.iosCar, el.value);
     });
   }
 }
