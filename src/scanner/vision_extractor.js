@@ -385,7 +385,8 @@ function iosAnalyzeCardVisuals(cardImg) {
   const midGoldRatio = midGoldCnt / Math.max(1, midTot);
 
   const isGoldBackdrop = goldRatio >= 0.20 && topGoldRatio >= 0.35 && midGoldRatio >= 0.18 && topBlueRatio < 0.06 && topRedRatio < 0.06 && brYel < 0.10;
-  const isGold = (goldRatio >= 0.20 && brWh >= 0.25) || isGoldBackdrop;
+  const isRClassGold = redRatio >= 0.18 && goldRatio >= 0.08 && brWh >= 0.25;
+  const isGold = (goldRatio >= 0.20 && brWh >= 0.25) || isGoldBackdrop || isRClassGold;
   const isMaxBadge = !isGold && brYel >= 0.13;
   const coloredBg = Math.max(blueRatio, redRatio, goldRatio);
 

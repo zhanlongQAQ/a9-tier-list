@@ -282,8 +282,9 @@ function renderIosScanResults() {
         topCands.unshift(it.suggestedCar);
         candIds.add(it.suggestedCar.id);
       }
-      if (topCands.length) {
-        quickCandsHtml = `<div class="ios-quick-cands">${topCands.slice(0, 4).map(c => {
+      const showChips = topCands.length > 0 && (!it.car || it.ambiguous || topCands.length >= 2);
+      if (showChips) {
+        quickCandsHtml = `<div class="ios-quick-cands">${topCands.slice(0, 3).map(c => {
           const isSel = Boolean(it.car && it.car.id === c.id);
           return `<button type="button" class="ios-cand-chip ${isSel ? "selected" : ""}" data-ios-pick-car="${esc(it.uid)}" data-car-id="${esc(c.id)}">${isSel ? "✅" : "👆 一键选定"} [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · ${c.rank}</button>`;
         }).join("")}</div>`;

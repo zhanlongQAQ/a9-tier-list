@@ -720,31 +720,38 @@ tbody tr:hover { background: var(--bg-card-hover); }
   .ios-row { grid-template-columns: 24px 116px 1fr; gap: 8px; padding: 10px; }
   .ios-row > div:last-child { grid-column: 1 / -1; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.15); }
   .ios-thumb { width: 112px; height: 56px; }
-  /* 手机端待确认/未匹配/低清项：大图全宽 + 文字/一键选车/大下拉框/大星级按钮全宽易点 */
+  /* 手机端待确认/未匹配/低清项：清晰大图 + 选车 + 状态 + 星级全部紧凑排在一屏内，无需上下翻找 */
   .ios-row.warn, .ios-row.err {
-    grid-template-columns: 28px 1fr;
-    gap: 10px;
-    padding: 14px 12px;
+    grid-template-columns: 26px 1fr;
+    gap: 6px 8px;
+    padding: 10px 10px;
+  }
+  .ios-row.warn > input[type="checkbox"], .ios-row.err > input[type="checkbox"] {
+    width: 20px; height: 20px; margin-top: 2px;
   }
   .ios-row.warn .ios-thumb-wrap, .ios-row.err .ios-thumb-wrap {
-    width: 100%;
-    max-width: 340px;
+    width: 224px;
+    max-width: 100%;
   }
   .ios-row.warn .ios-thumb, .ios-row.err .ios-thumb {
-    width: 100%;
-    height: auto;
-    aspect-ratio: 2 / 1;
-    border-radius: 9px;
+    width: 224px;
+    max-width: 100%;
+    height: 112px;
+    border-radius: 8px;
   }
   .ios-row.warn .ios-row-info, .ios-row.err .ios-row-info {
     grid-column: 1 / -1;
   }
-  .ios-row.warn .ios-mini-btn, .ios-row.err .ios-mini-btn {
-    padding: 9px 14px; font-size: 14px; min-height: 40px;
+  .ios-row.warn .ios-row-actions, .ios-row.err .ios-row-actions {
+    padding-top: 6px;
   }
-  .ios-cand-chip { width: 100%; font-size: 14px; padding: 10px 12px; min-height: 44px; }
+  .ios-row.warn .ios-mini-btn, .ios-row.err .ios-mini-btn {
+    padding: 6px 11px; font-size: 13px; min-height: 34px;
+  }
+  .ios-quick-cands { gap: 5px; margin-top: 6px; }
+  .ios-cand-chip { width: 100%; font-size: 13px; padding: 7px 10px; min-height: 36px; }
   .ios-mini-btn { padding: 6px 9px; font-size: 12px; }
-  .ios-car-sel { font-size: 15px; min-height: 46px; padding: 10px 12px; }
+  .ios-car-sel { font-size: 14px; min-height: 40px; padding: 6px 10px; margin-top: 6px; }
   .gt-grid { grid-template-columns: 1fr; }
   .wall-row { grid-template-columns: 1fr; }
   .wall-label { flex-direction: row; justify-content: space-between; padding: 8px 12px; }
@@ -4634,7 +4641,8 @@ function iosAnalyzeCardVisuals(cardImg) {
   const midGoldRatio = midGoldCnt / Math.max(1, midTot);
 
   const isGoldBackdrop = goldRatio >= 0.20 && topGoldRatio >= 0.35 && midGoldRatio >= 0.18 && topBlueRatio < 0.06 && topRedRatio < 0.06 && brYel < 0.10;
-  const isGold = (goldRatio >= 0.20 && brWh >= 0.25) || isGoldBackdrop;
+  const isRClassGold = redRatio >= 0.18 && goldRatio >= 0.08 && brWh >= 0.25;
+  const isGold = (goldRatio >= 0.20 && brWh >= 0.25) || isGoldBackdrop || isRClassGold;
   const isMaxBadge = !isGold && brYel >= 0.13;
   const coloredBg = Math.max(blueRatio, redRatio, goldRatio);
 
@@ -6305,8 +6313,23 @@ function iosCheckMatchedMergeConflict(prevM, cand) {
     return { conflicted: true, reasonCode: "matched_ocr_conflict", reasonText: `OCR 车名冲突 (${prevM.rawName} vs ${cand.rawName})` };
   }
   const mad = iosArtFpMad(prevM._artFp, cand._artFp);
-  if (mad != null && mad >= 28.0) {
-    return { conflicted: true, reasonCode: "matched_artfp_conflict", reasonText: `卡面图像差异过大 (MAD=${mad.toFixed(1)})` };
+  if (mad != null && mad >= 52.0) {
+    // 实拍录屏中金车/R车自带动态流光扫过与 4~6px 滑屏抖动（同一辆车实测 MAD 可达 30~42）：
+    // 仅当卡面差异极大(MAD>=52)且缺少双方清晰车名共识、或该车在当前分数下存在同分撞车风险时，才判定为卡面冲突
+    const bothNamedSame = iosReadableOcrKey(prevM.rawName).length >= 3
+      && iosReadableOcrKey(cand.rawName).length >= 3
+      && !iosNamesConflict(cand.rawName, prevM.rawName, prevM.car);
+    const hasRankCollision = prevM.car && iosRankStateHasOtherCandidates(prevM.car, {
+      isGold: Boolean(prevM.isGold),
+      isMaxBadge: Boolean(prevM.isMaxBadge),
+      promoBlocked: Boolean(prevM.promoBlocked),
+      visStars: prevM.stars || 0,
+      rkMax: prevM.starMaxRank,
+      bpReq: prevM.bpReq,
+    });
+    if (!bothNamedSame || hasRankCollision) {
+      return { conflicted: true, reasonCode: "matched_artfp_conflict", reasonText: `卡面图像差异过大 (MAD=${mad.toFixed(1)})` };
+    }
   }
   return { conflicted: false };
 }
@@ -7787,8 +7810,9 @@ function renderIosScanResults() {
         topCands.unshift(it.suggestedCar);
         candIds.add(it.suggestedCar.id);
       }
-      if (topCands.length) {
-        quickCandsHtml = `<div class="ios-quick-cands">${topCands.slice(0, 4).map(c => {
+      const showChips = topCands.length > 0 && (!it.car || it.ambiguous || topCands.length >= 2);
+      if (showChips) {
+        quickCandsHtml = `<div class="ios-quick-cands">${topCands.slice(0, 3).map(c => {
           const isSel = Boolean(it.car && it.car.id === c.id);
           return `<button type="button" class="ios-cand-chip ${isSel ? "selected" : ""}" data-ios-pick-car="${esc(it.uid)}" data-car-id="${esc(c.id)}">${isSel ? "✅" : "👆 一键选定"} [${esc(c.cls)}] ${esc(c.en)}${c.zh ? ` (${esc(c.zh)})` : ""} · ${c.rank}</button>`;
         }).join("")}</div>`;

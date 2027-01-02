@@ -549,6 +549,16 @@ function report(id, title, input, expected, actual, ok, ms) {
         const confRun = await runScenario(conflictFrames, false);
         const aeonRec = confRun.byCar.get("tushek_aeon_e_5025");
 
+        // D) Real-video shimmer tolerance: same car Devel Sixteen (5254, 6★ gold, identical OCR) with glow shimmer MAD=36 MUST NOT false-conflict!
+        const shimmerA = new Uint8Array(384);
+        for (let i = 0; i < 384; i++) shimmerA[i] = Math.min(255, Math.max(0, tex1A[i] + ((i % 2 === 0) ? 36 : -36)));
+        const shimmerFrames = [
+          { vis: gold6, rk: { cur: devel.rank, max: devel.rank }, bp: noBp, nFp: tex1N, aFp: tex1A, ocr: "DEVEL SIXTEEN" },
+          { vis: gold6, rk: { cur: devel.rank, max: devel.rank }, bp: noBp, nFp: tex2N, aFp: shimmerA, ocr: "DEVEL SIXTEEN" },
+        ];
+        const shimRun = await runScenario(shimmerFrames, false);
+        const develRec = shimRun.byCar.get(devel.id);
+
         return {
           diffOnIds: diffOn.byCarIds.length, diffOnHasBoth: diffOn.byCarIds.includes(apex.id) && diffOn.byCarIds.includes(dbs.id), diffOnCacheHits: diffOn.counters.cacheHits, diffOnOcrCalls: diffOn.counters.ocrCalls,
           diffOffHasBoth: diffOff.byCarIds.includes(apex.id) && diffOff.byCarIds.includes(dbs.id), diffOffOcrCalls: diffOff.counters.ocrCalls,
@@ -558,6 +568,7 @@ function report(id, title, input, expected, actual, ok, ms) {
           aeonUnchecked: aeonRec ? (!aeonRec.checked && aeonRec.needsReview) : false,
           confKeptUnm: confRun.keptUnm.length,
           confBoundedMergeDupes: confRun.mergeDupes.length,
+          shimNoFalseConflict: shimRun.counters.matchedConflicts === 0 && Boolean(develRec && develRec.checked && !develRec.needsReview),
         };
       } finally {
         iosDetectCardBoxes = origDetect; iosCropRGBA = origCrop; iosAnalyzeCardVisuals = origVis;
@@ -571,7 +582,8 @@ function report(id, title, input, expected, actual, ok, ms) {
       && res.diffOffHasBoth === true && res.diffOffOcrCalls === 2
       && res.sameOnIds === 1 && res.sameOnCacheHits === 2 && res.sameOnOcrCalls === 1
       && res.sameOffIds === 1 && res.sameOffCacheHits === 0 && res.sameOffOcrCalls === 3
-      && res.confCount === 2 && res.aeonUnchecked === true && res.confKeptUnm === 1 && res.confBoundedMergeDupes === 1;
+      && res.confCount === 2 && res.aeonUnchecked === true && res.confKeptUnm === 1 && res.confBoundedMergeDupes === 1
+      && res.shimNoFalseConflict === true;
     report(
       "SYN-6", "实际 iosProcessFrameRGBA 路径：Cache ON/OFF 对照 + 撞分异车连续帧 + 唯一车真重复提速 + matched→matched 冲突保留与防无限重复",
       "A) Apex+DBS 3922连续帧(ON/OFF)；B) 孤立唯一分车Devel Sixteen(5254) 3连续帧(ON/OFF)；C) Aeon E同ID冲突帧(4★vs2★)连续出现2次",

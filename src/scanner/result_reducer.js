@@ -125,8 +125,23 @@ function iosCheckMatchedMergeConflict(prevM, cand) {
     return { conflicted: true, reasonCode: "matched_ocr_conflict", reasonText: `OCR 车名冲突 (${prevM.rawName} vs ${cand.rawName})` };
   }
   const mad = iosArtFpMad(prevM._artFp, cand._artFp);
-  if (mad != null && mad >= 28.0) {
-    return { conflicted: true, reasonCode: "matched_artfp_conflict", reasonText: `卡面图像差异过大 (MAD=${mad.toFixed(1)})` };
+  if (mad != null && mad >= 52.0) {
+    // 实拍录屏中金车/R车自带动态流光扫过与 4~6px 滑屏抖动（同一辆车实测 MAD 可达 30~42）：
+    // 仅当卡面差异极大(MAD>=52)且缺少双方清晰车名共识、或该车在当前分数下存在同分撞车风险时，才判定为卡面冲突
+    const bothNamedSame = iosReadableOcrKey(prevM.rawName).length >= 3
+      && iosReadableOcrKey(cand.rawName).length >= 3
+      && !iosNamesConflict(cand.rawName, prevM.rawName, prevM.car);
+    const hasRankCollision = prevM.car && iosRankStateHasOtherCandidates(prevM.car, {
+      isGold: Boolean(prevM.isGold),
+      isMaxBadge: Boolean(prevM.isMaxBadge),
+      promoBlocked: Boolean(prevM.promoBlocked),
+      visStars: prevM.stars || 0,
+      rkMax: prevM.starMaxRank,
+      bpReq: prevM.bpReq,
+    });
+    if (!bothNamedSame || hasRankCollision) {
+      return { conflicted: true, reasonCode: "matched_artfp_conflict", reasonText: `卡面图像差异过大 (MAD=${mad.toFixed(1)})` };
+    }
   }
   return { conflicted: false };
 }
